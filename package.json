@@ -1,12 +1,16 @@
 {
   "name": "subagent-skills",
   "version": "0.1.0",
-  "private": true,
+  "description": "Run approved development plans with separate Pi worker and reviewer sessions in a Git worktree.",
+  "keywords": ["pi-package", "pi-extension"],
+  "repository": { "type": "git", "url": "git+https://github.com/alexslep04/subagent-skills.git" },
+  "files": ["extensions/orchestrate.ts", "src/*.ts", "docs/acceptance.md"],
   "type": "module",
   "engines": { "node": ">=22.19.0" },
   "scripts": {
     "test": "node --experimental-strip-types --test test/*.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "smoke": "node --experimental-strip-types test/fixtures/pi-smoke.mjs"
   },
   "pi": { "extensions": ["./extensions/orchestrate.ts"] },
   "peerDependencies": {

@@ -1,5 +1,79 @@
-# Job Application Agent
+# subagent-skills
 
-## Superpowers for Pi
+Run an approved development plan in Pi. Pick a worker and a reviewer, approve the tasks and checks, then watch progress while Pi runs one assignment at a time. The extension creates local Git checkpoints. You decide what to integrate.
 
-This project pins the [Superpowers](https://github.com/obra/superpowers) Pi package to v7.1.0 in `.pi/settings.json`. Start `pi` from the repository root and approve the project when prompted. Pi installs the package and loads its skills automatically. Try `/skill:brainstorming` to invoke a skill directly.
+This is an experimental Pi extension, not a collection of public skills. It works without Superpowers. It provides no background service, automatic push, merge or deployment.
+
+## Install
+
+Use Node.js 22.19 or later, Git with a configured commit identity, and the Node distribution of Pi (tested with 1.10.0). Configure the models in Pi first. Inspect packages before installing: Pi extensions run with your permissions.
+
+From a separate trusted project, install a reviewed local checkout and restart Pi:
+
+```sh
+pi install /absolute/path/to/subagent-skills
+```
+
+Once a reviewed revision is available on GitHub, replace `REVIEWED_SHA` with its commit ID:
+
+```sh
+pi install git:github.com/alexslep04/subagent-skills@REVIEWED_SHA
+```
+
+The Git command is a template, not a published release. See [acceptance and release checks](docs/acceptance.md) for what has been exercised.
+
+## First run
+
+Start Pi in a **clean, committed Git repository**. Put your plan outside the checkout or commit it first. Use a disposable project for the first run.
+
+1. `/orchestrate setup` — choose personal model assignments and project check commands. Manual selection uses no inference. Recommendations and conversational changes require consent to send model metadata and preferences. The architect and fallback are optional. Automatic fallback is off by default.
+2. `/orchestrate validate path/to/plan.json` — choose one methodology and approve the mapping. JSON needs no translation call. Markdown requires permission to send the plan and approved check IDs to the architect or current model. Validation does not start work.
+3. `/orchestrate start path/to/plan.json` — reuse matching approval or prepare again. Check the branch, scope, roles, tools and verification commands before confirming. Omit the path to choose a plan. The worker runs in a new sibling worktree, not the source checkout.
+4. `/orchestrate status` — inspect the saved stage, progress and worktree path without calling a model. A quiet widget does not mean the worker has failed.
+5. `/orchestrate pause` — request cancellation in the owning session. **Wait for `paused` before editing.** Inspect the linked worktree, not the original checkout.
+6. `/orchestrate resume` — inspect the recovery proposal, changes and affected tasks before confirming. Recovery starts a fresh stage, not the old model conversation.
+
+Example setup check map (use real executables and argument arrays, not shell strings or Windows `.cmd` shims):
+
+```json
+{"unit":{"executable":"node","argv":["--test"]}}
+```
+
+Example structured plan for a repository with a Node test suite:
+
+```json
+{
+  "tasks": [{
+    "id": "trim",
+    "requirements": "Trim leading and trailing spaces when normalizing a display name.",
+    "acceptance": ["Internal spaces are preserved", "Whitespace-only input becomes an empty string"],
+    "scope": ["src/name.js", "test/name.test.js"],
+    "dependsOn": [],
+    "checks": ["unit"]
+  }],
+  "finalChecks": ["unit"],
+  "completion": ["The full test suite passes"]
+}
+```
+
+Scope entries are literal repository-relative paths or directories, not globs. Empty check arrays mean **no automated checks** at that stage. Make dependencies and verification explicit. Only select checks that can run in a fresh worktree.
+
+## Execution and trust
+
+A worker gets an initial attempt plus two revisions shared across failed checks and requested changes. An explicitly enabled fallback gets one additional attempt. A fresh read-only reviewer checks the actual diff after checks pass. Each approved snapshot gets a local checkpoint; final checks and any required branch review follow. `complete` means ready for your inspection, not merged. Review the branch and handle any push, merge and worktree cleanup yourself.
+
+**A worktree is not a sandbox.** Workers have shell and file tools. They and your checks can access files, credentials and the network with your OS permissions. Reviewers get read, grep, find and ls; read access is not confined to the checkout. Plans, instructions, source, diffs and evidence can reach selected providers. Never include secrets in settings, commands or plans. Pi's agent directory contains `subagent-skills/models.json` and repository-specific settings, approvals and current/previous checkpoints under `subagent-skills/runs/`. Protect this directory; it can contain sensitive project data.
+
+Keep Pi open. Ordinary input and shell shortcuts are guarded during execution, but other extensions, slash commands and external processes can bypass those hooks. Use one Pi agent directory for all sessions in the repository. Startup does not resume work. Shutdown requests cancellation; hard kills may leave descendants. If cleanup, ownership, history or edit impact is uncertain, stop and inspect manually. Do not delete locks or reset the worktree to force a restart.
+
+Edits confined to the active task require fresh checks and review. Earlier approvals remain historical. Edits affecting approved tasks or unknown scope, changed instructions or plans, exhausted attempts and blocked runs may require manual reconciliation; there is no automatic rebase, override or in-place replacement of an unfinished plan. Restore approved inputs if appropriate, or preserve the current work and prepare a separate clean checkout after verifying processes have stopped.
+
+## Methodology handoff
+
+Choose `plan-only` for built-in stage instructions or an explicit structured plan with `implement`, `review`, `reReview` on tasks and optional `finalReview` at plan level. Do not combine a coordinator workflow with the extension. Resolve human decisions, unsupported gates and ambiguous review cadence before starting.
+
+The adapter recognizes the Superpowers v7.1.0 `subagent-driven-development` skill and its sibling final reviewer. It loads stage templates, not the outer delegation loop. A custom Pi skill named `orchestrate-NAME` can supply `implementer-prompt.md`, `task-reviewer-prompt.md`, `re-review-prompt.md` and optionally `final-review.md` alongside its `SKILL.md`. Child sessions disable automatic extensions, skills, context files and MCP. Models requiring extension-only providers may be unavailable there. Scripted template routing does not establish live model compliance.
+
+## Development
+
+Run `npm ci`, `npm test`, `npm run typecheck` and `npm run smoke` in the source checkout. The smoke test installs into a temporary Pi profile and uses scripted loopback responses. No provider credentials are required. The development checkout pins Superpowers for contributors; it is not a runtime dependency. The job application agent is deferred to a separate project.
