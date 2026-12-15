@@ -104,6 +104,7 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   let ended = false;
   let settled = false;
   let workerBlocked = false;
+  let unexpectedModel = false;
   const review = expected.stage === 'implement' ? undefined : decisions(expected);
   for await (const event of events(stdout)) {
     if (settled) throw new SessionError('Unexpected event after settlement');
@@ -119,7 +120,7 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
       case 'message_end':
         message = event.message;
         if (model && object(message) && message.role === 'assistant' &&
-            (message.model !== model.id || message.provider !== model.provider)) throw new SessionError('Unexpected Pi model');
+            (message.model !== model.id || message.provider !== model.provider)) unexpectedModel = true;
         break;
       case 'agent_end':
         ended = event.willRetry === false;
@@ -130,6 +131,9 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
         settled = true;
     }
   }
+  // Drain the stream before reporting a mismatch. Cancelling an already exiting child
+  // can race Windows process cleanup and mask the actual error.
+  if (unexpectedModel) throw new SessionError('Unexpected Pi model');
   if (object(message) && message.stopReason === 'error') {
     throw new SessionError(providerFailure(text(message.errorMessage) ? message.errorMessage : undefined));
   }
