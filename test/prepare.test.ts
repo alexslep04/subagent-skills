@@ -51,6 +51,20 @@ test('plan-only translation preserves source, criteria, dependency, checks and n
   assert.equal(approvals.length, 1);
 });
 
+test('translator sees plan-only as the confirmed methodology, not an extra stage or a ban on implementation', async () => {
+  const f = fixture();
+  f.input.source = 'Use plan-only mode. Implement exactly two tasks in order.\n' + source;
+  await prepare(f.input);
+  const instructions = f.prompts[0]!.split('Source plan:')[0]!;
+  assert.match(instructions, /Confirmed methodology: plan-only/);
+  assert.match(instructions, /no external methodology/i);
+  assert.match(instructions, /not a task stage/i);
+  assert.match(instructions, /implementation and review still apply/i);
+  f.input.translate = async () => ({...draft,blockers:['Explicit instruction: do not implement']});
+  await assert.rejects(prepare(f.input), /Preparation blocked: Explicit instruction/);
+  assert.equal(f.approvals.length,1);
+});
+
 test('explicit reference beats installation order; exactly one task reviewer, scoped re-review and branch review', async () => {
   const f = fixture();
   f.input.source = 'Use superpowers:subagent-driven-development\n' + source;

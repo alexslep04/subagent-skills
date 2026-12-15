@@ -129,8 +129,13 @@ function prompt(input: PreparationInput, methodology: string) {
     'Preserve scope, dependencies, verification, constraints and completion criteria. Do not invent missing requirements.',
     'Only use available check IDs. Map matching test commands to unit where available. Put missing checks, ambiguous requirements, unsupported stages or human gates in blockers.',
     'The controller supplies implementation, task review, revision and optional final review. Never include a second coordinator.',
-    methodology === plain ? 'Preserve any explicit stage instructions as implement, review, reReview or finalReview text.' :
-      `Stage instructions come from ${methodology}. Report conflicts in blockers.`,
+    `Confirmed methodology: ${methodology}.`,
+    methodology === plain ? [
+      '“Use plan-only mode” means no external methodology. This selection is already satisfied by the controller.',
+      'It is not a task stage or blocker. Implementation and review still apply after launch approval.',
+      'Preserve explicit stage instructions as implement, review, reReview or finalReview text.',
+      'Report separate restrictions such as “do not implement” or required human decisions in blockers.',
+    ].join(' ') : `Stage instructions come from ${methodology}. Report conflicts in blockers.`,
     `Available check IDs: ${JSON.stringify(Object.keys(input.settings.checks))}`,
     'Source plan:', input.source,
   ].join('\n');
