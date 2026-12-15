@@ -13,8 +13,8 @@ import { render } from '../src/view.ts';
 const model = { provider: 'fixture', id: 'agent', name: 'Demo', reasoning: false };
 const draft = { tasks: [{ id: 'one', requirements: 'test', acceptance: ['works'], dependsOn: [],
   scope: ['one.txt'], checks: [], implement: 'SECRET_FIXTURE' }], completion: ['done'], finalChecks: [] };
-async function fixture(t: TestContext) {
-  const f = await repo();
+async function fixture(t: TestContext, unborn = false) {
+  const f = await repo(unborn);
   t.after(f.cleanup);
   const data = join(f.dir, 'user');
   const source = join(f.dir, 'input plan.json');
@@ -68,6 +68,21 @@ test('one command; missing setup and status do not start inference or create a w
   assert.equal(f.calls(), 0);
   assert.equal(await f.store.read(), null);
   assert.equal((await git(f.root, 'branch', '--list')).split('\n').length, 1);
+});
+
+test('validate and start explain missing baseline; setup can create it without inference',async t=>{
+  const f = await fixture(t,true);
+  const p = f.session();
+  for (const action of ['validate','start']) {
+    await p.command(`${action} ${f.source}`);
+    assert.match(p.notes.at(-1)!,/initial commit.*orchestrate setup/i);
+  }
+  assert.equal(p.confirmations.length,0);
+  await p.command('setup');
+  assert.equal(await git(f.root,'rev-list','--count','HEAD'),'1');
+  await p.command(`validate ${f.source}`);
+  assert.match(p.notes.at(-1)!,/Validated/);
+  assert.equal(f.calls(),0);
 });
 
 for (const stop of ['pause','reload','new','quit']) test(`responsive while working; ${stop} stops and records pause`, { timeout: 20000 }, async t => {

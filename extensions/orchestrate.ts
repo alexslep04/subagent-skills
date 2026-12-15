@@ -6,6 +6,7 @@ import { openWorkspace, startingPoint } from '../src/git.ts';
 import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
 import { initial, type State } from '../src/loop.ts';
 import { prepare, type Approval } from '../src/prepare.ts';
+import { ensureGit, requireReady } from '../src/readiness.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
 import { clean, label, render, status, type SafeEvent } from '../src/view.ts';
@@ -180,6 +181,8 @@ export function register(pi: ExtensionAPI, options: Options) {
         if (action === 'status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read()));
         if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active. Pause it first.', 'warning');
         pending = controller;
+        if (action === 'setup' && !await ensureGit(ctx.cwd,ctx.ui,controller.signal)) return;
+        if (action === 'validate' || action === 'start') await requireReady(ctx.cwd);
         const store = await openStore(options.data,ctx.cwd);
         if (action === 'setup') return await configure(ctx,options.data,store.dir,controller.signal);
         const run = await execution(ctx,options,store,action,arg,controller.signal);

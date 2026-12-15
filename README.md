@@ -14,17 +14,21 @@ From a separate trusted project, install a reviewed local checkout and restart P
 pi install /absolute/path/to/subagent-skills
 ```
 
-Once a reviewed revision is available on GitHub, replace `REVIEWED_SHA` with its commit ID:
+To install from GitHub, replace `REVIEWED_SHA` with the full commit ID you reviewed:
 
 ```sh
 pi install git:github.com/alexslep04/subagent-skills@REVIEWED_SHA
 ```
 
-The Git command is a template, not a published release. See [acceptance and release checks](docs/acceptance.md) for what has been exercised.
+For a project-only install, use `pi install -l` instead. A pinned install stays at its commit: run the same install command with the new SHA, then `/reload`. Review changes to `.pi/settings.json` before committing them. See [acceptance and release checks](docs/acceptance.md) for what has been exercised.
 
 ## First run
 
-Start Pi in a **clean, committed Git repository**. Put your plan outside the checkout or commit it first. Use a disposable project for the first run.
+Start Pi in a trusted project folder. Use a disposable project for the first run. A clean Git baseline is required before validation and execution.
+
+On a new project, `/orchestrate setup` asks before initializing Git and separately before making a local initial commit. Toggle each file you want, choose **Review selected files**, then check the list for secrets before confirming. Nothing is preselected. An empty folder can start with an empty commit. Git hooks can run; setup never changes your Git identity or pushes. If you decline the commit you can still configure models in an initialized repository.
+
+Already staged files and changes in established projects are yours to handle manually. Run `git status` and review what to commit or ignore, including any files left out of the selection. Put private plans outside the checkout. If Git is not ready, `validate` and `start` give guidance without making a commit or requesting translation.
 
 1. `/orchestrate setup` — choose personal model assignments and project check commands. Manual selection uses no inference. Recommendations and conversational changes require consent to send model metadata and preferences. The architect and fallback are optional. Automatic fallback is off by default.
 2. `/orchestrate validate path/to/plan.json` — choose one methodology and approve the mapping. JSON needs no translation call. Markdown requires permission to send the plan and approved check IDs to the architect or current model. Validation does not start work.

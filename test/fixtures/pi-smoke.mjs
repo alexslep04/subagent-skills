@@ -14,7 +14,7 @@ import { repo, git } from './repo.ts';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cli = join(getPackageDir(), 'dist', 'cli.js');
-const f = await repo();
+const f = await repo(true);
 const agentDir = join(f.dir,'agent');
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   /^(path|pathext|systemroot|windir|comspec|temp|tmp|lang|localappdata|appdata)$/i.test(key)));
@@ -57,7 +57,7 @@ try {
   await mkdir(agentDir);
   const config = { providers: { fixture: { baseUrl:`http://127.0.0.1:${server.address().port}/v1`, api:'openai-completions',apiKey:'dummy',models:[{id:'demo',name:'Demo',reasoning:false,contextWindow:32000,maxTokens:2048}] } } };
   await writeFile(join(agentDir,'models.json'), JSON.stringify(config));
-  const source = join(f.dir,'plan.json');
+  const source = join(f.root,'plan.json');
   await writeFile(source, JSON.stringify({tasks:[{id:'one',requirements:'write demo.txt',scope:['demo.txt'],acceptance:['scripted'],dependsOn:[],checks:[]}],completion:['done'],finalChecks:[]}));
   for (const path of [root,...process.argv.slice(2).map(p=>resolve(p))]) {
     await promisify(execFile)(process.execPath,[cli,'install',path],{...options,timeout:25000});
@@ -79,7 +79,7 @@ try {
       const response = {type:'extension_ui_response',id:e.id};
       if (e.method==='confirm') response.confirmed = true;
       else if (e.method==='editor') response.value='{}';
-      else if (e.method==='select') response.value=['Accept','Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
+      else if (e.method==='select') response.value=['Review selected files','1. [ ] plan.json','Accept','Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
       else if (e.method==='input') response.value=source;
       else continue;
       send(response);
@@ -103,6 +103,7 @@ try {
   assert.equal(commands.filter(c=>c.name==='orchestrate').length,1);
   if (process.argv[2]) assert.ok(commands.some(c=>c.name==='skill:subagent-driven-development'));
   await command('config','setup');
+  assert.equal(await git(f.root,'ls-tree','--name-only','HEAD'),'plan.json');
   await command('plan',`validate ${source}`);
   assert.ok(notes.some(n=>n.includes(`tasks · ${method}`)));
   assert.equal(requests,0);

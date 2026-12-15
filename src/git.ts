@@ -8,8 +8,8 @@ const exec = promisify(execFile);
 export type Workspace = { root: string; path: string; branch: string; baseline: string };
 export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; diff: string };
 
-async function git(cwd: string, args: string[], index?: string) {
-  const env = { ...process.env };
+export async function git(cwd: string, args: string[], index?: string) {
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
   for (const name of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE','GIT_PREFIX']) delete env[name];
   if (index) env.GIT_INDEX_FILE = index;
   const result = await exec('git', ['--literal-pathspecs', ...args], {
