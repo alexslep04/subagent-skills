@@ -38,6 +38,12 @@ export function inScope(path: string, scope: string[]) {
   return scope.some(entry => entry !== '' && (entry === path || path.startsWith(entry.replace(/\/$/, '') + '/')));
 }
 
+export async function changedPaths(ws: Workspace, oldTree: string, newTree: string): Promise<string[]> {
+  if (![oldTree, newTree].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw Error('Invalid snapshot ID');
+  const names = await git(ws.path, ['diff','--no-renames','--no-ext-diff','--no-textconv','--name-only','-z',oldTree,newTree,'--']);
+  return names.split('\0').filter(Boolean);
+}
+
 export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) throw Error('Invalid Git baseline');
   const path = ws.path;
@@ -53,13 +59,13 @@ export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
     await git(path, ['add','--all','--','.'], index);
     const tree = (await git(path, ['write-tree'], index)).trim();
     const diffArgs = ['diff','--no-renames','--no-ext-diff','--no-textconv'];
-    const [names, diff, meta] = await Promise.all([
-      git(path, [...diffArgs,'--name-only','-z',base,tree,'--']),
+    const [paths, diff, meta] = await Promise.all([
+      changedPaths(ws, base, tree),
       git(path, [...diffArgs,'--binary',base,tree,'--']),
       git(path, ['log','-1','--format=%T %P',head]),
     ]);
     const [headTree, ...parents] = meta.trim().split(' ');
-    return { base, head, headTree: headTree!, parents, tree, paths: names.split('\0').filter(Boolean), diff };
+    return { base, head, headTree: headTree!, parents, tree, paths, diff };
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 

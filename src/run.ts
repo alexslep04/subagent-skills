@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
+import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Job } from './pi.ts';
 import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
@@ -65,10 +65,13 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const snapshot = await inspect(prior.ws, base(prior.state, prior.ws));
   const process = prior.child ? await processStatus(prior.child.pid) :
     prior.phase === 'running' && prior.intent && prior.intent.kind !== 'checkpoint' ? 'unknown' : 'clear';
-  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process });
-  if (!('proposed' in proposal)) throw Error(proposal.reason);
+  const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
+  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
+  if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
   if (!await ctx.resume.confirm(proposal)) return null;
-  return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head,
+  const touched = proposal.proposed.history.length > prior.state.history.length && prior.state.task
+    ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
+  return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head, touched,
     intent: undefined, child: undefined, reason: undefined };
 }
 
@@ -113,7 +116,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
         const uncertain = error instanceof Error && error.message.includes('recovery-required');
         if (uncertain || action.kind === 'checkpoint' || signal.aborted) {
           await save({ phase: uncertain || action.kind === 'checkpoint' ? 'interrupted' : 'paused',
-            reason: uncertain ? 'Unverified process cleanup' : 'Interrupted action' });
+            cleanupUnverified: uncertain, reason: uncertain ? 'Unverified process cleanup' : 'Interrupted action' });
           return state;
         }
         outcome = { kind: 'error', reason: `${action.kind} failed; inspect provider, executable or workspace` };

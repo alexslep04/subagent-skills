@@ -19,6 +19,7 @@ export type RecordV1 = {
   child?: { pid: number; startedAt: number };
   lastResult?: string;
   recovered?: boolean;
+  cleanupUnverified?: boolean;
   reason?: string;
 };
 export type Store = {

@@ -1,17 +1,37 @@
-import type { Snapshot } from './git.ts';
+import { inScope, type Snapshot } from './git.ts';
 import { apply, next, type Plan, type State } from './loop.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
-export type Observed = Inputs & { snapshot: Snapshot; process: 'clear' | 'alive' | 'unknown' };
-export type Recovery =
+export type Observed = Inputs & { snapshot: Snapshot; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
+type Impact = string[] | 'unknown';
+export type Recovery = { affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
-  | { kind: 'continue' | 'inspect'; reason: string; proposed: State };
+  | { kind: 'continue' | 'inspect'; reason: string; proposed: State });
+
+export function affected(plan: Plan, paths: string[], touched: RecordV1['touched'] = {}): Impact {
+  const impacted = new Set<string>();
+  for (const path of paths) {
+    const owners = plan.tasks.filter(t => inScope(path, t.scope) ||
+      (Object.hasOwn(touched, t.id) && touched[t.id]!.includes(path)));
+    if (!owners.length) return 'unknown';
+    for (const task of owners) impacted.add(task.id);
+  }
+  let previous;
+  do {
+    previous = impacted.size;
+    for (const task of plan.tasks) if (task.dependsOn.some(id => impacted.has(id))) impacted.add(task.id);
+  } while (impacted.size !== previous);
+  return plan.tasks.filter(task => impacted.has(task.id)).map(task => task.id);
+}
 
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
 export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const { state, intent } = record;
   const { snapshot } = actual;
+  if (record.cleanupUnverified) {
+    return { kind: 'blocked', reason: 'Process tree cleanup was not verified; inspect manually' };
+  }
   if (actual.process !== 'clear' || record.recovered) {
     return { kind: 'blocked', reason: 'Uncertain ownership or incomplete history; inspect manually' };
   }
@@ -35,7 +55,21 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     return { kind: 'inspect', reason: 'Reviewed commit exists; record it without replay', proposed };
   }
   if (snapshot.head !== record.head || snapshot.tree !== state.snapshot) {
-    return { kind: 'blocked', reason: 'Unreconciled workspace changes' };
+    // Compare to the last observed tree, not the last approved task's entire diff.
+    const changed = actual.changed ?? snapshot.paths;
+    const impact = affected(state.plan, changed, record.touched);
+    const details = { affected: impact, changed, invalidated: ['checks', 'review'] };
+    if (!changed.length || impact === 'unknown') {
+      return { ...details, kind: 'blocked', reason: 'Unknown edit impact; broader verification required' };
+    }
+    const task = state.task;
+    if (!task || !changed.every(path => inScope(path, task.scope)) ||
+        state.history.some(item => impact.includes(item.taskId))) {
+      return { ...details, kind: 'blocked', reason: `Reconcile changes to ${impact.join(', ')} before proceeding` };
+    }
+    const proposed: State = { ...state, phase: 'check', sequence: state.sequence + 1,
+      snapshot: snapshot.tree, evidence: [], reason: undefined };
+    return { ...details, kind: 'inspect', reason: 'Keep edits and repeat checks and review?', proposed };
   }
   if (intent && 'key' in effect) {
     if (effect.kind === 'implement' && (effect.role === 'fallback' ||
