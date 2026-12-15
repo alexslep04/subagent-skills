@@ -85,7 +85,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       const show = () => ui.setWidget(widget,[`Translating plan · ${label(model)} · ${Math.floor((Date.now()-started)/1000)}s`]);
       show();
       const timer = setInterval(show,1000);
-      try { return await infer(ctx,model,prompt,signal); }
+      try { return await infer(ctx,model,prompt,signal,'plan'); }
       finally { clearInterval(timer); ui.setWidget(widget,undefined); }
     },
     approve: async candidate => {

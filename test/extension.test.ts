@@ -35,10 +35,13 @@ async function fixture(t: TestContext, unborn = false) {
       cwd: f.root, hasUI: true, isIdle: () => true, isProjectTrusted: () => true,
       model, thinkingLevel: 'off', scopedModels: [], getSystemPromptOptions: () => ({ skills: [] }),
       modelRegistry: { getAvailable: () => [model], find: () => model,
-        streamSimple: () => {
+        streamSimple: (_model:unknown, request:{systemPrompt:string;tools:{name:string}[];messages:{content:string}[]}) => {
           calls++; if (!translation) throw Error('unexpected inference');
-          return {result:async()=>({model:model.id,provider:model.provider,stopReason:'stop',
-            content:[{type:'text',text:JSON.stringify(translation)}]})};
+          assert.doesNotMatch(request.systemPrompt+request.messages[0]!.content,/respond only|return JSON|to a JSON object|Shape:/i);
+          const name=request.tools[0]!.name;
+          assert.equal(name,'submit_plan');
+          return {result:async()=>({model:model.id,provider:model.provider,stopReason:'toolUse',
+            content:[{type:'text',text:'I mapped the tasks.'},{type:'toolCall',id:'1',name,arguments:translation}]})};
         } },
       ui: {
         select: async (title: string, options: string[]) => {

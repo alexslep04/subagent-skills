@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Job } from './pi.ts';
+import { SessionError } from './protocol.ts';
 import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
 import { reconcile, type Inputs, type Recovery } from './recover.ts';
 import type { RecordV1, Store } from './store.ts';
@@ -54,7 +55,6 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     `You are the assigned ${action.key.stage} agent, not a coordinator. Apply only the stage criteria below.`,
     'Use the supplied JSON context and inline workspace diff in place of template placeholders and diff files.',
     'The controller owns checks, commits and delegation. Never commit, push, merge, or dispatch agents.',
-    ...(action.kind === 'implement' ? [] : ['Use the final JSON response contract instead of any template report format. Report missing context as blocked.']),
     action.instructions, JSON.stringify(context), 'Workspace diff:', before.diff,
   ].join('\n');
   const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
@@ -82,7 +82,7 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const touched = proposal.proposed.history.length > prior.state.history.length && prior.state.task
     ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
   return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head, touched,
-    intent: undefined, child: undefined, reason: undefined };
+    intent: undefined, child: undefined, reason: undefined, retryReview: undefined };
 }
 
 export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State> {
@@ -131,10 +131,10 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
             cleanupUnverified: uncertain, reason: uncertain ? 'Unverified process cleanup' : 'Interrupted action' });
           return state;
         }
-        const reason = action.kind === 'implement'
-          ? 'Worker session or workspace verification failed. Inspect the provider and worktree; no approval recorded.'
-          : `${action.kind} failed; inspect provider, executable or workspace`;
-        outcome = { kind: 'error', reason };
+        const diagnostic = error instanceof SessionError ? error.message : 'Session or workspace verification failed.';
+        const retry = action.kind === 'review' || action.kind === 'final-review';
+        outcome = { kind:'error', reason:`${action.kind}: ${diagnostic}` +
+          (retry ? ' Use /orchestrate resume to retry review on the unchanged snapshot.' : '') };
         after = before;
       }
       if (action.kind === 'implement' && outcome.kind === 'result') {
@@ -156,6 +156,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       const updated = apply(state, outcome);
       const touched = action.kind === 'checkpoint' ? { ...record.touched, [action.taskId]: before.paths } : record.touched;
       await save({ state: updated, head: after.head, phase: 'ready', touched, intent: undefined, child: undefined,
+        retryReview: outcome.kind === 'error' && (action.kind === 'review' || action.kind === 'final-review') ? action.kind : undefined,
         lastResult: outcome.kind === 'result' ? outcome.result.decision : outcome.kind });
     }
   } finally { await ctx.store.release(lease); }

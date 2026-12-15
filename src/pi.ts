@@ -2,7 +2,7 @@ import { isAbsolute } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { runProcess, type Exit, type ProcessHooks } from './process.ts';
-import { readResult, type AssignmentKey, type Result } from './protocol.ts';
+import { readResult, SessionError, type AssignmentKey, type Result } from './protocol.ts';
 
 export type Binding = {
   provider: string;
@@ -23,7 +23,7 @@ export type Job = {
 function requireSuccess(exit: Exit, signal: AbortSignal) {
   if (exit.state === 'recovery-required') throw Error('Process cleanup uncertain: recovery-required');
   signal.throwIfAborted();
-  if (exit.state !== 'exited' || exit.code !== 0 || exit.signal) throw Error(`Pi exit failure (${exit.code})`);
+  if (exit.state !== 'exited' || exit.code !== 0 || exit.signal) throw new SessionError(`Pi exit failure (${exit.code})`);
 }
 
 export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks): Promise<Result> {
@@ -48,19 +48,18 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
         const [provider, id, , , thinking] = row.split(/\s+/);
         return provider === model.provider && id === model.id &&
           (!model.thinking || model.thinking === 'off' || thinking === 'yes');
-      })) throw Error('Exact Pi model unavailable');
+      })) throw new SessionError('Exact Pi model unavailable in the child session. Check credentials and provider settings.');
 
   const worker = key.stage === 'implement';
-  const tools = worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls'];
-  if (worker) common.push('--extension',fileURLToPath(new URL('./worker-blocker.ts',import.meta.url)));
+  const tools = worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls','approve_task','request_changes','report_blocker'];
+  const extension = worker ? './worker-blocker.ts' : './review-tools.ts';
+  common.push('--extension',fileURLToPath(new URL(extension,import.meta.url)));
   const argv = [...common, '--mode', 'json', '--provider', model.provider, '--model', model.id,
     ...(model.thinking ? ['--thinking', model.thinking] : []),
     ...(tools.length ? ['--tools', tools.join(',')] : ['--no-tools'])];
-  const stdin = worker
-    ? `${job.prompt}\nWork normally. Ignore any template reporting format. If blocked or missing required context, call report_blocker and stop.`
-    : `${job.prompt}\nReturn one JSON object with "key":${JSON.stringify(key)} and ` +
-      '"decision":"approved" or "decision":"changes_requested","feedback":["..."]. ' +
-      'If blocked, use the same key and "decision":"blocked","reason":"...".';
+  const stdin = `${job.prompt}\nIgnore any template reporting format. ` + (worker
+    ? 'If blocked or missing required context, call report_blocker and stop.'
+    : 'After inspection, record your decision once with approve_task, request_changes or report_blocker. This is your last tool action.');
   const stream = new PassThrough();
   const invalid = new AbortController();
   const result = readResult(stream, key, model).catch((error: unknown) => { invalid.abort(); return { error }; });

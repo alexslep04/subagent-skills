@@ -40,6 +40,17 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
   }
   const effect = next(state);
+  const stage = state.task ? 'review' : 'final-review';
+  const legacyReview = state.reason === `${stage} failed; inspect provider, executable or workspace`;
+  if (state.phase === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
+      record.lastResult === 'error' && (record.retryReview === stage || legacyReview) &&
+      record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) {
+    if (snapshot.head !== record.head || snapshot.tree !== state.snapshot) {
+      return { kind:'blocked', reason:'Workspace changed since verification. Recheck the original snapshot before retrying review.' };
+    }
+    return { kind:'inspect', reason:`Retry ${stage} on the unchanged verified snapshot? This starts a new reviewer session.`,
+      proposed:{...state,phase:stage,sequence:state.sequence+1,reason:undefined} };
+  }
   // Older launchers discarded the underlying worker error. Never infer success from it.
   // Offer a verified, user-confirmed handoff of existing edits, not a replay of the worker.
   const legacyEdits = effect.kind === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&

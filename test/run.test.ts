@@ -104,6 +104,40 @@ test('legacy implementation failure: offer existing scoped edits for fresh check
   assert.equal(await git(ws.path,'show','HEAD:B.txt'),'existing');
 });
 
+test('confirmed retry of a failed review uses the same checked tree, not another worker or check',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  const stages:string[]=[];
+  ctx.agent=async job=>{
+    stages.push(job.key.stage);
+    if (job.key.stage==='implement') {
+      await writeFile(join(ws.path,'B.txt'),'existing');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    if (stages.length===2) throw Error('SECRET');
+    return {key:job.key,decision:'approved'};
+  };
+  const stopped=await drive(ctx,fresh());
+  assert.equal(stopped.phase,'blocked');
+  assert.doesNotMatch(stopped.reason!,/SECRET/);
+  const saved=(await store.read())!;
+  const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline)};
+  const reason='review failed; inspect provider, executable or workspace';
+  const legacy={...saved,retryReview:undefined,reason,state:{...saved.state,reason}};
+  assert.equal(reconcile(legacy,actual).kind,'inspect');
+  assert.equal(reconcile({...legacy,lastResult:'blocked'},actual).kind,'blocked');
+  assert.equal(reconcile(legacy,{...actual,process:'unknown'}).kind,'blocked');
+  assert.equal(reconcile(legacy,{...actual,snapshot:{...actual.snapshot,tree:'drift'}}).kind,'blocked');
+  const resumed={...ctx,start:undefined,resume};
+  await drive({...resumed,resume:{...resume,confirm:async proposal=>{
+    assert.match(proposal.reason,/retry.*review/i); return false;
+  }}},fresh());
+  assert.deepEqual(await store.read(),saved);
+  const result=await drive(resumed,fresh());
+  assert.equal(result.phase,'complete');
+  assert.deepEqual(stages,['implement','review','review','final']);
+  assert.equal(new Set((await store.read())!.reservations).size,4);
+});
+
 test('interruption after reservation preserves fallback limit; live orphan and stale source block', async t => {
   const { ws, state } = await setup(t);
   const record: RecordV1 = { version: 1, ws, phase: 'running', head: ws.baseline, touched: {},

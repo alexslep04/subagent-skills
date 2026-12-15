@@ -40,7 +40,8 @@ test('passes task by stdin, restricts review tools and opts into only approved r
   const args: string[] = request.args;
   const value = (flag: string) => args[args.indexOf(flag) + 1];
   for (const flag of ['--no-mcp','--no-session','--no-extensions','--no-context-files','--no-skills','--no-approve','--no-prompt-templates']) assert.ok(args.includes(flag));
-  assert.deepEqual(value('--tools')?.split(',').sort(), ['find','grep','ls','read']);
+  assert.deepEqual(value('--tools')?.split(',').sort(), ['approve_task','find','grep','ls','read','report_blocker','request_changes']);
+  assert.doesNotMatch(request.input,/Return one JSON|attemptId|response contract/);
   assert.equal(value('--provider'), 'local');
   assert.equal(value('--model'), 'test:7b');
   assert.equal(value('--thinking'), 'medium');

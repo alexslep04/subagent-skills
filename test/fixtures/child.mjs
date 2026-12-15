@@ -20,12 +20,12 @@ if (args[0] === 'tree') {
   const emit = event => console.log(JSON.stringify(event));
   emit({ type: 'session', id: 's' });
   emit({ type: 'agent_start' });
-  const key = { runId: 'r', taskId: 'A', attemptId: '1', stage: 'review', snapshot: 'abc' };
-  const result = { key, decision: 'approved' };
+  emit({type:'tool_execution_start',toolName:'approve_task',toolCallId:'1',args:{}});
+  emit({type:'tool_execution_end',toolName:'approve_task',toolCallId:'1',isError:false});
   process.stderr.write('x'.repeat(256 * 1024));
   emit({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop',
     provider: 'local', model: input.includes('different') ? 'other' : 'test:7b',
-    content: [{ type: 'text', text: JSON.stringify(result) }] } });
+    content: [{ type: 'text', text: 'Looks good.' }] } });
   emit({ type: 'agent_end', willRetry: false });
   emit({ type: 'agent_settled', aborted: false });
   if (input.includes('nonzero')) process.exitCode = 7;

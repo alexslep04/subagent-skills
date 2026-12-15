@@ -94,9 +94,8 @@ export async function setup(ctx: SetupContext): Promise<Settings | null> {
       const prompt = [
         'Recommend a routine implementation worker and independent reviewer, optionally an architect and fallback.',
         'Consider capability and user preferences. Zero or missing price does not imply free inference. Explain uncertainty.',
-        'Return JSON {"roles":{"worker":{"provider":"...","id":"..."},"reviewer":...},"rationale":"..."}.',
-        'Use exact catalog bindings including thinking when listed. Models may repeat. Return roles:null if ambiguous.',
-        'For edits return only requested changes, using null to clear optional assignments.',
+        'Use exact catalog bindings including thinking when listed. Models may repeat. Leave ambiguous assignments for manual selection.',
+        'For edits change only the requested assignments.',
         JSON.stringify({ catalog: choices, current, request }),
       ].join('\n');
       const proposed = await ctx.recommend(model, prompt);

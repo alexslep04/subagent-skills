@@ -72,6 +72,7 @@ test('each recommendation needs consent; natural language edits preserve other r
   assert.match(f.prompts[1]!, /Use Qwen/);
   assert.doesNotMatch(JSON.stringify([f.prompts, f.writes]), /PRIVATE_|baseUrl|apiKey|headers/);
   assert.match(f.prompts[0]!, /not.*free/i);
+  assert.doesNotMatch(f.prompts[0]!, /return JSON|respond only|response format/i);
 });
 
 test('ambiguous names or unavailable assignments require manual resolution, never fuzzy replacement', async () => {

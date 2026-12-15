@@ -22,15 +22,17 @@ if (process.argv.includes('--list-models')) {
     writeFileSync(file, content);
     result = 'I made the changes. PRIVATE_WORKER_OUTPUT';
   } else {
-    const key = JSON.parse(input.match(/with "key":(\{[^\n]+\}) and /)[1]);
+    if (/Return one JSON|JSON response contract|attemptId/.test(input)) throw Error('reviewer response contract');
+    const final = input.includes('assigned final agent');
     if (input.includes('PRIVATE_WORKER_OUTPUT')) throw Error('raw worker output leaked');
     if (!input.includes('diff --git') || !input.includes('verify criteria') || !input.includes('passed')) throw Error('missing reviewer context');
-    if (key.stage === 'final' && existsSync('A.txt') && !input.includes('diff --git a/A.txt')) throw Error('missing final diff');
-    result = key.stage === 'review' && input.includes('+second')
-      ? { key, decision: 'changes_requested', feedback: ['fix boundary'] }
-      : { key, decision: 'approved' };
+    if (final && existsSync('A.txt') && !input.includes('diff --git a/A.txt')) throw Error('missing final diff');
+    const changes = !final && input.includes('+second');
+    result = {toolName:changes ? 'request_changes' : 'approve_task',args:changes ? {feedback:'fix boundary'} : {}};
   }
   for (const event of [{type:'session'}, {type:'agent_start'},
-    {type:'message_end', message:{role:'assistant', stopReason:'stop', provider:'fixture', model:'agent',content:[{type:'text',text:worker ? result : JSON.stringify(result)}]}},
+    ...(worker ? [] : [{type:'tool_execution_start',toolCallId:'1',...result},
+      {type:'tool_execution_end',toolCallId:'1',toolName:result.toolName,isError:false}]),
+    {type:'message_end', message:{role:'assistant', stopReason:'stop', provider:'fixture', model:'agent',content:[{type:'text',text:worker ? result : 'Review finished.'}]}},
     {type:'agent_end',willRetry:false}, {type:'agent_settled',aborted:false}]) console.log(JSON.stringify(event));
 }
