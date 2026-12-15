@@ -20,7 +20,7 @@ To install from GitHub, replace `REVIEWED_SHA` with the full commit ID you revie
 pi install git:github.com/alexslep04/subagent-skills@REVIEWED_SHA
 ```
 
-For a project-only install, use `pi install -l` instead. A pinned install stays at its commit: run the same install command with the new SHA, then `/reload`. Review changes to `.pi/settings.json` before committing them. See [acceptance and release checks](docs/acceptance.md) for what has been exercised.
+For a project-only install, use `pi install -l` instead. A pinned install stays at its commit: run the same install command with the new SHA, then `/reload`. If the only local change is the 40-character commit hash for `git:github.com/alexslep04/subagent-skills` in tracked `.pi/settings.json`, you can run without committing the update. Setup, validation and start check both staged and unstaged versions. The original checkout keeps your changes; the worker worktree uses the committed settings. Changes to other packages, settings or source files still require review. See [acceptance and release checks](docs/acceptance.md) for what has been exercised.
 
 ## First run
 

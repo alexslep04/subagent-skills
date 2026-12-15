@@ -73,6 +73,72 @@ test('decline, concurrent staging and pre-existing staging never commit user wor
   await assert.rejects(git(f.root,'rev-parse','--verify','HEAD'));
 });
 
+const pin = (digit: string) => `git:github.com/alexslep04/subagent-skills@${digit.repeat(40)}`;
+const settings = (digit: string) => JSON.stringify({packages:[pin(digit),'npm:other@1'],enabledModels:['local']},null,2)+'\n';
+async function pinnedProject() {
+  const f = await repo();
+  const file = join(f.root,'.pi','settings.json');
+  await mkdir(join(f.root,'.pi'));
+  await writeFile(file,settings('a'));
+  await git(f.root,'add','.pi/settings.json');
+  await git(f.root,'commit','-m','Pin extension');
+  return {...f,file};
+}
+
+for (const stage of ['unstaged','staged','both']) test(`only the extension pin changed (${stage}): setup, validation and isolated launch preserve it`,async t=>{
+  const f=await pinnedProject(); t.after(f.cleanup);
+  if (stage !== 'unstaged') {
+    await writeFile(f.file,settings('b'));
+    await git(f.root,'add','.pi/settings.json');
+  }
+  if (stage !== 'staged') await writeFile(f.file,settings('c').replaceAll('\n','\r\n'));
+  const index=await git(f.root,'write-tree');
+  const original=await readFile(f.file,'utf8');
+  const ui=dialogs(); await ensureGit(f.root,ui,signal);
+  assert.deepEqual(ui.messages,[]);
+  await requireReady(f.root);
+  const ws=await openWorkspace(f.root,'pinned');
+  assert.equal(await git(ws.path,'show','HEAD:.pi/settings.json'),settings('a').trim());
+  assert.equal(await git(f.root,'write-tree'),index);
+  assert.equal(await readFile(f.file,'utf8'),original);
+});
+
+test('pin exception rejects unrelated changes in either layer, malformed settings and other dirty files',async t=>{
+  const f=await pinnedProject(); t.after(f.cleanup);
+  const changed=settings('b');
+  for (const raw of [changed.replace('local','cloud'),changed.replace('other@1','other@2'),
+    changed.replace(pin('b'),'git:github.com/alexslep04/subagent-skills@main'),changed.replace('alexslep04','other'),
+    changed.slice(0,-2),settings('a').replace('  ', '    ')]) {
+    await writeFile(f.file,raw);
+    await assert.rejects(requireReady(f.root),/git status/i);
+  }
+  await writeFile(f.file,changed.replace('local','cloud'));
+  await git(f.root,'add','.pi/settings.json');
+  await writeFile(f.file,changed);
+  await assert.rejects(requireReady(f.root),/git status/i);
+  await git(f.root,'add','.pi/settings.json');
+  await writeFile(f.file,changed.replace('local','cloud'));
+  await assert.rejects(requireReady(f.root),/git status/i);
+  await writeFile(f.file,changed);
+  await writeFile(join(f.root,'base.txt'),'changed');
+  await assert.rejects(requireReady(f.root),/git status/i);
+  await assert.rejects(openWorkspace(f.root,'blocked'),/clean/i);
+});
+
+test('an object package pin is allowed but package filters and file mode changes are not',async t=>{
+  const f=await pinnedProject(); t.after(f.cleanup);
+  const objectSettings = (digit:string,autoload=true) => JSON.stringify({packages:[{source:pin(digit),autoload}]});
+  await writeFile(f.file,objectSettings('a'));
+  await git(f.root,'commit','-am','Use package options');
+  await writeFile(f.file,objectSettings('b'));
+  await requireReady(f.root);
+  await writeFile(f.file,objectSettings('b',false));
+  await assert.rejects(requireReady(f.root),/git status/i);
+  await writeFile(f.file,objectSettings('b'));
+  await git(f.root,'add','--chmod=+x','.pi/settings.json');
+  await assert.rejects(requireReady(f.root),/git status/i);
+});
+
 test('broken Git metadata never triggers initialization',async t=>{
   const f = await repo(); t.after(f.cleanup);
   const dir=join(f.dir,'broken'); await mkdir(dir); await writeFile(join(dir,'.git'),'broken');

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -27,16 +27,48 @@ export async function startingPoint(root: string) {
   const head = await rev(root, 'HEAD^{commit}').catch(() => { throw Error('A committed baseline is required'); });
   return { head, tree: await rev(root, `${head}^{tree}`) };
 }
+const extensionPin = /^git:github\.com\/alexslep04\/subagent-skills@[a-f0-9]{40}$/i;
+function pinnedSettings(text: string) {
+  const packages: unknown = JSON.parse(text)?.packages;
+  if (!Array.isArray(packages)) return;
+  const pins = packages.map(p => typeof p === 'string' ? p : p?.source)
+    .filter((p): p is string => typeof p === 'string' && extensionPin.test(p));
+  if (pins.length !== 1) return;
+  const pin = pins[0]!;
+  // Only mask the hash in a unique package entry. Keep every other byte except CRLF.
+  const parts = text.replaceAll('\r\n','\n').split(JSON.stringify(pin));
+  if (parts.length !== 2) return;
+  return { pin, template: parts.join(JSON.stringify(pin.slice(0,-40))) };
+}
+
+async function onlyPinChanged(root: string) {
+  const file = '.pi/settings.json';
+  try {
+    const [head,index,working] = await Promise.all([
+      git(root,['cat-file','blob',`HEAD:${file}`]), git(root,['cat-file','blob',`:${file}`]),
+      readFile(join(root,file),'utf8'),
+    ]);
+    const baseline = pinnedSettings(head);
+    if (!baseline) return false;
+    const versions = [pinnedSettings(index),pinnedSettings(working)];
+    return versions.every(v => v?.template === baseline.template) && versions.some(v => v?.pin !== baseline.pin);
+  } catch { return false; }
+}
+
 // Only a single empty root commit can run without carrying project files into the worker.
 // Before the file picker opens, allow potential plans; recheck the exact choice before use.
 export async function cleanSource(root: string, planPath?: string) {
-  const status = await git(root,['status','--porcelain=v1','-z','--untracked-files=all']);
+  const status = await git(root,['status','--porcelain=v2','-z','--untracked-files=all']);
   if (!status) return true;
+  // Exactly one ordinary modification, with regular file mode unchanged in all three trees.
+  if (/^1 (?:M\.|\.M|MM) N\.\.\. 100644 100644 100644 [a-f0-9]+ [a-f0-9]+ \.pi\/settings\.json\0$/.test(status)) {
+    return onlyPinChanged(root);
+  }
   if ((await git(root,['log','-1','--format=%P'])).trim() || await git(root,['ls-tree','HEAD'])) return false;
   const plan = planPath && relative(root,planPath).split(sep).join('/');
   return status.split('\0').filter(Boolean).every(entry => {
-    if (!entry.startsWith('?? ')) return false;
-    const path = entry.slice(3);
+    if (!entry.startsWith('? ')) return false;
+    const path = entry.slice(2);
     return path === '.pi/settings.json' || path === '.pi/git/.gitignore' ||
       (/\.(md|json)$/i.test(path) && (plan === undefined ? /plan/i.test(path) : path === plan));
   });
