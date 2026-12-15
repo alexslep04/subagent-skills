@@ -40,10 +40,17 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
   }
   const effect = next(state);
-  if (effect.kind === 'blocked' || effect.kind === 'complete') {
+  // Older launchers discarded the underlying worker error. Never infer success from it.
+  // Offer a verified, user-confirmed handoff of existing edits, not a replay of the worker.
+  const legacyEdits = effect.kind === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
+    record.lastResult === 'error' && state.reason === 'implement failed; inspect provider, executable or workspace' &&
+    record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
+    snapshot.head === record.head && snapshot.tree !== state.snapshot && snapshot.paths.length > 0 &&
+    !!state.task?.checks.length && snapshot.paths.every(path=>inScope(path,state.task!.scope));
+  if ((effect.kind === 'blocked' && !legacyEdits) || effect.kind === 'complete') {
     return { kind: 'blocked', reason: state.reason ?? 'Run already complete' };
   }
-  if (intent && (intent.kind !== effect.kind || intent.id !== ('key' in effect ? effect.key.attemptId : effect.id))) {
+  if (intent && (effect.kind === 'blocked' || intent.kind !== effect.kind || intent.id !== ('key' in effect ? effect.key.attemptId : effect.id))) {
     return { kind: 'blocked', reason: 'Unmatched action in checkpoint' };
   }
   if (intent && effect.kind === 'checkpoint' && snapshot.head !== intent.head) {
@@ -69,7 +76,10 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     }
     const proposed: State = { ...state, phase: 'check', sequence: state.sequence + 1,
       snapshot: snapshot.tree, evidence: [], reason: undefined };
-    return { ...details, kind: 'inspect', reason: 'Keep edits and repeat checks and review?', proposed };
+    const reason = legacyEdits
+      ? 'Previous worker completion was not verified. Inspect the existing work, then run fresh checks and independent review?'
+      : 'Keep edits and repeat checks and review?';
+    return { ...details, kind: 'inspect', reason, proposed };
   }
   if (intent && 'key' in effect) {
     if (effect.kind === 'implement' && (effect.role === 'fallback' ||

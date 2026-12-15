@@ -1,0 +1,3 @@
+# Natural worker responses
+
+Use the approved architecture: separate process completion from semantic approval. Workers, revisions and fallback models do normal work, not response serialization. Never parse their prose, require a success marker, or ask a second model to repair it. The controller owns assignment identity, Git evidence, checks and review. Only worker child sessions receive a narrow blocker tool, not a delegation API. Treat its signal as sticky and do not retain raw output. Reviewer verdicts remain strict and keyed. Reject failed processes, unfinished turns, identity mismatches and out-of-scope or absent work. Preserve safe existing checkpoints; never restart inference during upgrade.

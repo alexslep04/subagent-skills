@@ -40,9 +40,22 @@ test('two real tasks: failed check, review rejection, revision, two Git checkpoi
   const saved = (await store.read())!;
   assert.equal(saved.phase, 'complete');
   assert.equal(saved.reservations.length, 8); // 4 workers, 3 task reviews and 1 final review
-  assert.equal(JSON.stringify(saved).includes('PRIVATE_CHECK_OUTPUT'), false);
+  assert.doesNotMatch(JSON.stringify(saved), /PRIVATE_CHECK_OUTPUT|PRIVATE_WORKER_OUTPUT/);
   assert.equal(await git(ws.root, 'rev-parse','HEAD'), ws.baseline);
   await assert.rejects(drive(ctx, fresh()), /existing/i);
+});
+
+test('a settled worker without a task diff cannot advance; an explicit blocker takes precedence',async t=>{
+  for (const blocked of [false,true]) {
+    const {ctx,ws}=await setup(t);
+    const stopped=await drive({...ctx,agent:async job=>{
+      if (blocked) await writeFile(join(ws.path,'B.txt'),'partial');
+      return blocked ? {key:job.key,decision:'blocked',reason:'Worker reported a blocker'} : {key:job.key,decision:'done',evidence:[]};
+    },command:async()=>{throw Error('Unexpected check');}},fresh());
+    assert.equal(stopped.phase,'blocked');
+    assert.match(stopped.reason!,blocked ? /reported a blocker/ : /no changes/i);
+    assert.equal(stopped.history.length,0);
+  }
 });
 
 test('aborted before spawn, missing checks, unavailable executables and quota errors never auto-retry', async t => {
@@ -61,6 +74,34 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
     assert.equal(result.phase, 'blocked');
     assert.ok((await db.read())!.reservations.length <= 1);
   }
+});
+
+test('legacy implementation failure: offer existing scoped edits for fresh checks and review only after confirmation',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  await drive({...ctx,agent:async()=>{ throw Error('old failure'); }},fresh());
+  const saved=(await store.read())!;
+  const reason='implement failed; inspect provider, executable or workspace';
+  const legacy={...saved,reason,state:{...saved.state,reason}};
+  const lease=await store.claim();
+  try { await store.save(lease,legacy); } finally { await store.release(lease); }
+  const resumed={...ctx,start:undefined,resume};
+  await assert.rejects(drive(resumed,fresh()),/implement failed/);
+  await writeFile(join(ws.path,'B.txt'),'existing');
+  const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline)};
+  assert.equal(reconcile({...legacy,lastResult:'blocked'},actual).kind,'blocked');
+  assert.equal(reconcile({...legacy,cleanupUnverified:true},actual).kind,'blocked');
+  assert.equal(reconcile(legacy,{...actual,process:'unknown'}).kind,'blocked');
+  assert.equal(reconcile(legacy,{...actual,changed:['other.txt']}).kind,'blocked');
+  await drive({...resumed,resume:{...resume,confirm:async proposal=>{
+    assert.match(proposal.reason,/existing work/i);
+    assert.match(proposal.diff!,/\+existing/);
+    return false;
+  }}},fresh());
+  assert.deepEqual(await store.read(),legacy);
+  const final=await drive(resumed,fresh());
+  assert.equal(final.phase,'complete');
+  assert.equal((await store.read())!.reservations.length,3); // original worker, reviewer, final reviewer
+  assert.equal(await git(ws.path,'show','HEAD:B.txt'),'existing');
 });
 
 test('interruption after reservation preserves fallback limit; live orphan and stale source block', async t => {

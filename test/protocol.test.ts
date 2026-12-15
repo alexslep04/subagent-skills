@@ -27,10 +27,23 @@ test('feedback survives split UTF-8, unicode line separators and CRLF', async ()
   const verdict = { key, decision: 'changes_requested', feedback: ['修正✨\u2028line 2'] };
   assert.deepEqual(await parse(answer(verdict)), verdict);
 });
-test('worker evidence and blocked final review are distinct results', async () => {
-  const done = { key: { ...key, stage: 'implement' as const }, decision: 'done', evidence: ['tests passed'] };
+const worker = { ...key, stage: 'implement' as const };
+const workerMessage = (reply: string, stopReason='stop') => line({type:'message_end', message:{
+  role:'assistant', provider:'fixture', model:'local', stopReason, content:[{type:'text',text:reply}],
+}});
+test('settled worker replies are opaque; only the controller can bind the assignment', async () => {
+  for (const reply of ['Implemented it. ✅','```js\nnot JSON\n```','',JSON.stringify(approved),'PRIVATE_WORKER_OUTPUT']) {
+    const result=await parse(workerMessage(reply),worker);
+    assert.deepEqual(result,{key:worker,decision:'done',evidence:[]});
+  }
   const blocked = { key: { ...key, stage: 'final' as const }, decision: 'blocked', reason: 'missing spec' };
-  for (const value of [done, blocked]) assert.deepEqual(await parse(answer(value), value.key), value);
+  assert.deepEqual(await parse(answer(blocked),blocked.key),blocked);
+});
+test('worker blocker signal survives later text and never forwards raw tool arguments',async()=>{
+  const event=line({type:'tool_execution_start',toolName:'report_blocker',toolCallId:'1',args:{reason:'SECRET'}});
+  const result=await parse(event+line({type:'turn_start'})+workerMessage('Finished'),worker);
+  assert.equal(result.decision,'blocked');
+  assert.doesNotMatch(JSON.stringify(result),/SECRET/);
 });
 for (const field of Object.keys(key)) {
   test(`rejects stale ${field}`, async () => {
@@ -51,9 +64,12 @@ for (const [name, body] of Object.entries({
   ...Object.fromEntries(['length', 'error', 'aborted', 'toolUse'].map(stop => [stop, answer(approved, stop)])),
 })) test(`rejects ${name}`, async () => { await assert.rejects(parse(body)); });
 
-test('worker cannot self-approve or omit evidence', async () => {
-  const worker = { ...key, stage: 'implement' as const };
-  for (const decision of ['approved', 'done']) await assert.rejects(parse(answer({ key: worker, decision }), worker));
+test('worker must still settle successfully under the selected model',async()=>{
+  for (const stop of ['length','error','aborted','toolUse']) await assert.rejects(parse(workerMessage('done',stop),worker));
+  const stream=start+workerMessage('done')+end;
+  await assert.rejects(readResult(bytes(stream),worker));
+  await assert.rejects(readResult(bytes(stream+settle),worker,{provider:'fixture',id:'other'}),/model/);
+  await assert.rejects(parse(workerMessage('Done'),key));
 });
 test('agent_end, abort, truncated EOF or a later run cannot certify success', async () => {
   for (const tail of ['', line({ type: 'agent_settled', aborted: true }), settle.trimEnd(), settle + start]) {

@@ -26,17 +26,13 @@ export function matchesKey(value: unknown, key: AssignmentKey): boolean {
     value.runId === key.runId && value.taskId === key.taskId && value.attemptId === key.attemptId &&
     value.stage === key.stage && value.snapshot === key.snapshot;
 }
-function decode(value: unknown, key: AssignmentKey): Result {
+function decodeReview(value: unknown, key: AssignmentKey): Result {
   if (!object(value) || !matchesKey(value.key, key)) throw Error('Wrong assignment');
   const count = Object.keys(value).length;
-  const { decision, feedback, evidence, reason } = value;
+  const { decision, feedback, reason } = value;
   if (decision === 'blocked' && count === 3 && text(reason)) return { key, decision, reason };
-  if (key.stage === 'implement') {
-    if (decision === 'done' && count === 3 && lines(evidence)) return { key, decision, evidence };
-  } else {
-    if (decision === 'approved' && count === 2) return { key, decision };
-    if (decision === 'changes_requested' && count === 3 && lines(feedback)) return { key, decision, feedback };
-  }
+  if (decision === 'approved' && count === 2) return { key, decision };
+  if (decision === 'changes_requested' && count === 3 && lines(feedback)) return { key, decision, feedback };
   throw Error('Invalid assignment result');
 }
 
@@ -65,12 +61,16 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   let message: unknown;
   let ended = false;
   let settled = false;
+  let workerBlocked = false;
   for await (const event of events(stdout)) {
     if (settled) throw Error('Unexpected event after settlement');
     switch (event.type) {
       case 'agent_start': case 'turn_start': case 'auto_retry_start': case 'message_start':
         message = undefined;
         ended = false;
+        break;
+      case 'tool_execution_start': case 'tool_execution_end':
+        if (event.toolName === 'report_blocker') workerBlocked = true;
         break;
       case 'message_end':
         message = event.message;
@@ -89,11 +89,16 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   if (model && (message.model !== model.id || message.provider !== model.provider)) {
     throw Error('Unexpected Pi model');
   }
+  // One isolated stream per assignment. Worker prose is neither a verdict nor evidence.
+  if (expected.stage === 'implement') {
+    if (workerBlocked) return { key: expected, decision: 'blocked', reason: 'Worker reported a blocker; inspect the task and workspace.' };
+    return { key: expected, decision: 'done', evidence: [] };
+  }
   const parts: string[] = [];
   for (const part of message.content) {
     if (object(part) && part.type === 'thinking') continue;
     if (!object(part) || part.type !== 'text' || typeof part.text !== 'string') throw Error('Invalid response block');
     parts.push(part.text);
   }
-  return decode(json(parts.join('')), expected);
+  return decodeReview(json(parts.join('')), expected);
 }

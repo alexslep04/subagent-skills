@@ -8,18 +8,22 @@ if (process.argv.includes('--list-models')) {
   if (existsSync('A.txt') && readFileSync('A.txt','utf8') === 'first') process.exitCode = 1;
 } else {
   const input = await text(process.stdin);
-  const key = JSON.parse(input.match(/with "key":(\{[^\n]+\}) and /)[1]);
+  const worker = input.includes('assigned implement agent');
   let result;
-  if (key.stage === 'implement') {
-    const file = `${key.taskId}.txt`;
-    let content = key.taskId === 'A' ? 'first' : 'done';
+  if (worker) {
+    if (/Return one JSON|JSON response contract|attemptId/.test(input)) throw Error('worker response contract');
+    if (!input.includes('report_blocker')) throw Error('missing escalation');
+    const file = JSON.parse(input.split('\n').find(line=>line.startsWith('{"requirements"'))).paths[0];
+    let content = file === 'A.txt' ? 'first' : 'done';
     if (existsSync(file)) {
       if (input.includes('fix boundary')) content = 'fixed';
       else if (input.includes('unit')) content = 'second';
     }
     writeFileSync(file, content);
-    result = { key, decision: 'done', evidence: ['implemented'] };
+    result = 'I made the changes. PRIVATE_WORKER_OUTPUT';
   } else {
+    const key = JSON.parse(input.match(/with "key":(\{[^\n]+\}) and /)[1]);
+    if (input.includes('PRIVATE_WORKER_OUTPUT')) throw Error('raw worker output leaked');
     if (!input.includes('diff --git') || !input.includes('verify criteria') || !input.includes('passed')) throw Error('missing reviewer context');
     if (key.stage === 'final' && existsSync('A.txt') && !input.includes('diff --git a/A.txt')) throw Error('missing final diff');
     result = key.stage === 'review' && input.includes('+second')
@@ -27,6 +31,6 @@ if (process.argv.includes('--list-models')) {
       : { key, decision: 'approved' };
   }
   for (const event of [{type:'session'}, {type:'agent_start'},
-    {type:'message_end', message:{role:'assistant', stopReason:'stop', provider:'fixture', model:'agent',content:[{type:'text',text:JSON.stringify(result)}]}},
+    {type:'message_end', message:{role:'assistant', stopReason:'stop', provider:'fixture', model:'agent',content:[{type:'text',text:worker ? result : JSON.stringify(result)}]}},
     {type:'agent_end',willRetry:false}, {type:'agent_settled',aborted:false}]) console.log(JSON.stringify(event));
 }

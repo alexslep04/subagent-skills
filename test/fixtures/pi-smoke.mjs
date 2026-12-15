@@ -21,14 +21,19 @@ const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
 Object.assign(env, { HOME:f.dir, USERPROFILE:f.dir, PI_CODING_AGENT_DIR:agentDir, PI_OFFLINE:'1', NO_PROXY:'127.0.0.1' });
 const options = { cwd:f.root, env, windowsHide:true };
 const method = process.argv[2] ? 'Superpowers' : 'plan-only';
-let requests = 0, reviewer = false, failure;
+let requests = 0, reviewer = false, failure, exerciseBlocker = false;
 const stages = [];
 const server = createServer(async (req,res) => {
   try {
     const body = JSON.parse(await text(req));
     const content = body.messages.find(m=>m.role==='user').content;
     const prompt = typeof content === 'string' ? content : content.map(p=>p.text).join('');
-    const key = JSON.parse(prompt.match(/with "key":(\{[^\n]+\}) and /)[1]);
+    const worker = prompt.includes('assigned implement agent');
+    const key = worker ? {stage:'implement'} : JSON.parse(prompt.match(/with "key":(\{[^\n]+\}) and /)[1]);
+    if (worker) {
+      assert.doesNotMatch(prompt,/Return one JSON|JSON response contract|attemptId/);
+      assert.ok(body.tools.some(t=>t.function.name==='report_blocker'));
+    } else assert.ok(!body.tools.some(t=>t.function.name==='report_blocker'));
     if (++requests === 1) return; // Keep the first assignment pending until /pause cancels Pi.
     if (stages.at(-1) !== key.stage) stages.push(key.stage);
     if (key.stage === 'final') {
@@ -42,8 +47,9 @@ const server = createServer(async (req,res) => {
       assert.ok(prompt.includes('unit passed'));
       assert.ok(body.tools.every(t=>['read','grep','ls','find'].includes(t.function.name)));
     }
-    const result = key.stage === 'implement' ? {key,decision:'done',evidence:['file written']} : {key,decision:'approved'};
-    const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_write',type:'function',function:{name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})}}]} : {role:'assistant',content:JSON.stringify(result)};
+    const result = worker ? 'I wrote demo.txt. Ready for review.' : JSON.stringify({key,decision:'approved'});
+    const fn = exerciseBlocker ? {name:'report_blocker',arguments:'{}'} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
+    const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_worker',type:'function',function:fn}]} : {role:'assistant',content:result};
     res.writeHead(200,{'Content-Type':'text/event-stream'});
     for (const choice of [{index:0,delta,finish_reason:null},{index:0,delta:{},finish_reason:tool?'tool_calls':'stop'}]) {
       res.write(`data: ${JSON.stringify({id:'chatcmpl-test',model:'demo',object:'chat.completion.chunk',created:1,choices:[choice]})}\n\n`);
@@ -122,7 +128,13 @@ try {
   const branch = await git(f.root,'branch','--format=%(refname:short)','--list','orchestrate/*');
   assert.equal(await git(f.root,'show',`${branch}:demo.txt`),'scripted');
   assert.equal(await git(f.root,'status','--porcelain'),'?? plan.json');
-  console.log(`PASS: ${requests} scripted HTTP requests, original unchanged, ${branch}`);
+  exerciseBlocker = true;
+  stages.length = 0;
+  await command('blocker',`start ${source}`);
+  await until(()=>notes.some(n=>n.startsWith('blocked')));
+  assert.match(notes.at(-1),/Worker reported a blocker/);
+  assert.deepEqual(stages,['implement']);
+  console.log(`PASS: ${requests} scripted HTTP requests, natural reply, separate blocker, original unchanged, ${branch}`);
 } finally {
   if(child && child.exitCode===null) {
     const closed=once(child,'close'); child.stdin.end();

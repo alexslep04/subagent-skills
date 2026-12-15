@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { PassThrough } from 'node:stream';
+import { fileURLToPath } from 'node:url';
 import { runProcess, type Exit, type ProcessHooks } from './process.ts';
 import { readResult, type AssignmentKey, type Result } from './protocol.ts';
 
@@ -49,14 +50,17 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
           (!model.thinking || model.thinking === 'off' || thinking === 'yes');
       })) throw Error('Exact Pi model unavailable');
 
-  const tools = key.stage === 'implement' ? job.workerTools : ['read','grep','find','ls'];
+  const worker = key.stage === 'implement';
+  const tools = worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls'];
+  if (worker) common.push('--extension',fileURLToPath(new URL('./worker-blocker.ts',import.meta.url)));
   const argv = [...common, '--mode', 'json', '--provider', model.provider, '--model', model.id,
     ...(model.thinking ? ['--thinking', model.thinking] : []),
     ...(tools.length ? ['--tools', tools.join(',')] : ['--no-tools'])];
-  const format = key.stage === 'implement' ? '"decision":"done","evidence":["..."]' :
-    '"decision":"approved" or "decision":"changes_requested","feedback":["..."]';
-  const stdin = `${job.prompt}\nReturn one JSON object with "key":${JSON.stringify(key)} and ${format}. ` +
-    'If blocked, use the same key and "decision":"blocked","reason":"...".';
+  const stdin = worker
+    ? `${job.prompt}\nWork normally. Ignore any template reporting format. If blocked or missing required context, call report_blocker and stop.`
+    : `${job.prompt}\nReturn one JSON object with "key":${JSON.stringify(key)} and ` +
+      '"decision":"approved" or "decision":"changes_requested","feedback":["..."]. ' +
+      'If blocked, use the same key and "decision":"blocked","reason":"...".';
   const stream = new PassThrough();
   const invalid = new AbortController();
   const result = readResult(stream, key, model).catch((error: unknown) => { invalid.abort(); return { error }; });

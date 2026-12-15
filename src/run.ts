@@ -54,7 +54,7 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     `You are the assigned ${action.key.stage} agent, not a coordinator. Apply only the stage criteria below.`,
     'Use the supplied JSON context and inline workspace diff in place of template placeholders and diff files.',
     'The controller owns checks, commits and delegation. Never commit, push, merge, or dispatch agents.',
-    'Use the final JSON response contract instead of any template report format. Report missing context as blocked.',
+    ...(action.kind === 'implement' ? [] : ['Use the final JSON response contract instead of any template report format. Report missing context as blocked.']),
     action.instructions, JSON.stringify(context), 'Workspace diff:', before.diff,
   ].join('\n');
   const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
@@ -131,12 +131,23 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
             cleanupUnverified: uncertain, reason: uncertain ? 'Unverified process cleanup' : 'Interrupted action' });
           return state;
         }
-        outcome = { kind: 'error', reason: `${action.kind} failed; inspect provider, executable or workspace` };
+        const reason = action.kind === 'implement'
+          ? 'Worker session or workspace verification failed. Inspect the provider and worktree; no approval recorded.'
+          : `${action.kind} failed; inspect provider, executable or workspace`;
+        outcome = { kind: 'error', reason };
         after = before;
       }
       if (action.kind === 'implement' && outcome.kind === 'result') {
-        outcome = after.paths.every(path => inScope(path, state.task!.scope)) ? { ...outcome, snapshot: after.tree }
-          : { kind: 'error', reason: 'Worker changed unapproved paths' };
+        if (!after.paths.every(path => inScope(path, state.task!.scope))) {
+          outcome = { kind: 'error', reason: 'Worker changed unapproved paths' };
+        } else if (outcome.result.decision === 'done' && !after.paths.length) {
+          outcome = { kind: 'error', reason: 'Worker finished with no changes to review.' };
+        } else {
+          const result = outcome.result.decision === 'done'
+            ? { ...outcome.result, evidence: [`Git: ${after.paths.length} changed path(s) in task scope`] }
+            : outcome.result;
+          outcome = { ...outcome, result, snapshot: after.tree };
+        }
       } else if (after.tree !== before.tree || (action.kind === 'checkpoint'
         ? outcome.kind !== 'saved' || outcome.commit !== after.head : before.head !== after.head)) {
         await save({ phase: 'interrupted', reason: 'Workspace changed during verification' });

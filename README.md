@@ -60,11 +60,15 @@ Scope entries are literal repository-relative paths or directories, not globs. E
 
 ## Execution and trust
 
+Workers, including revisions and fallbacks, can finish in ordinary language. The controller checks the Pi lifecycle and model identity, inspects the Git diff, and runs the approved checks. It does not parse, save or forward the worker's closing message. If a worker needs clarification it can signal `report_blocker`, a tool available only inside implementation sessions. A normal reply cannot override that signal or approve a task. No task diff means there is nothing to review. Reviewer decisions still require a structured response tied to the exact assignment.
+
 A worker gets an initial attempt plus two revisions shared across failed checks and requested changes. An explicitly enabled fallback gets one additional attempt. A fresh read-only reviewer checks the actual diff after checks pass. Each approved snapshot gets a local checkpoint; final checks and any required branch review follow. `complete` means ready for your inspection, not merged. Review the branch and handle any push, merge and worktree cleanup yourself.
 
 **A worktree is not a sandbox.** Workers have shell and file tools. They and your checks can access files, credentials and the network with your OS permissions. Reviewers get read, grep, find and ls; read access is not confined to the checkout. Plans, instructions, source, diffs and evidence can reach selected providers. Never include secrets in settings, commands or plans. Pi's agent directory contains `subagent-skills/models.json` and repository-specific settings, approvals and current/previous checkpoints under `subagent-skills/runs/`. Protect this directory; it can contain sensitive project data.
 
 Keep Pi open. Ordinary input and shell shortcuts are guarded during execution, but other extensions, slash commands and external processes can bypass those hooks. Use one Pi agent directory for all sessions in the repository. Startup does not resume work. Shutdown requests cancellation; hard kills may leave descendants. If cleanup, ownership, history or edit impact is uncertain, stop and inspect manually. Do not delete locks or reset the worktree to force a restart.
+
+For older runs blocked with `implement failed; inspect provider, executable or workspace`, `/orchestrate resume` can offer to verify existing edits if the original branch and HEAD are intact, approved checks exist, and the changes are confined to the unapproved task. Inspect the diff before confirming. This does not assume the previous worker succeeded or restore its conversation.
 
 Edits confined to the active task require fresh checks and review. Earlier approvals remain historical. Edits affecting approved tasks or unknown scope, changed instructions or plans, exhausted attempts and blocked runs may require manual reconciliation; there is no automatic rebase, override or in-place replacement of an unfinished plan. Restore approved inputs if appropriate, or preserve the current work and prepare a separate clean checkout after verifying processes have stopped.
 

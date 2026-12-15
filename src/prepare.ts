@@ -39,7 +39,7 @@ const stages = ['implement','review','reReview'] as const;
 const draftFields = ['tasks','completion','finalChecks','finalReview','methodology'];
 const planFields = [...draftFields,'version','runId','baseline','sourceFingerprint','instructions'];
 const minimal = {
-  implement: 'Implement the approved task within its scope and report verification evidence.',
+  implement: 'Implement the approved task within its scope and verify the acceptance criteria.',
   review: 'Independently evaluate the diff against the requirements and acceptance criteria.',
   reReview: 'Verify the requested fixes against the acceptance criteria and check for regressions.',
 };
