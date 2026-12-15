@@ -6,7 +6,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 export type Workspace = { root: string; path: string; branch: string; baseline: string };
-export type Snapshot = { base: string; head: string; tree: string; paths: string[]; diff: string };
+export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; diff: string };
 
 async function git(cwd: string, args: string[], index?: string) {
   const env = { ...process.env };
@@ -53,11 +53,13 @@ export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
     await git(path, ['add','--all','--','.'], index);
     const tree = (await git(path, ['write-tree'], index)).trim();
     const diffArgs = ['diff','--no-renames','--no-ext-diff','--no-textconv'];
-    const [names, diff] = await Promise.all([
+    const [names, diff, meta] = await Promise.all([
       git(path, [...diffArgs,'--name-only','-z',base,tree,'--']),
       git(path, [...diffArgs,'--binary',base,tree,'--']),
+      git(path, ['log','-1','--format=%T %P',head]),
     ]);
-    return { base, head, tree, paths: names.split('\0').filter(Boolean), diff };
+    const [headTree, ...parents] = meta.trim().split(' ');
+    return { base, head, headTree: headTree!, parents, tree, paths: names.split('\0').filter(Boolean), diff };
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 

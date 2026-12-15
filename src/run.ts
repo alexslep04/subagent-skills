@@ -1,0 +1,136 @@
+import { createHash } from 'node:crypto';
+import { checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
+import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
+import { launch, type Job } from './pi.ts';
+import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
+import { reconcile, type Inputs, type Recovery } from './recover.ts';
+import type { RecordV1, Store } from './store.ts';
+
+export type RunContext = {
+  store: Store;
+  start?: { ws: Workspace; state: State };
+  resume?: Inputs & { confirm: (proposal: Recovery) => Promise<boolean> };
+  resources: Pick<Job, 'entrypoint' | 'extensions' | 'skills' | 'workerTools'>;
+  checks: Record<string, Pick<ProcessSpec, 'executable' | 'argv'>>;
+  agent?: typeof launch;
+  command?: typeof runProcess;
+};
+type Action = Exclude<Effect, { kind: 'complete' | 'blocked' }>;
+const base = (state: State, ws: Workspace) => state.history.at(-1)?.commit ?? ws.baseline;
+
+async function execute(ctx: RunContext, record: RecordV1, action: Action, before: Snapshot,
+    signal: AbortSignal, hooks: ProcessHooks): Promise<Outcome> {
+  const { ws, state } = record;
+  const cwd = ws.path;
+  signal.throwIfAborted();
+  if (action.kind === 'checkpoint') {
+    const commit = await checkpoint(ws, before, state.task!.scope);
+    return { kind: 'saved', id: action.id, snapshot: before.tree, commit };
+  }
+  if (action.kind === 'check' || action.kind === 'final-check') {
+    const evidence: string[] = [];
+    for (const name of action.checks) {
+      const check = ctx.checks[name];
+      if (!Object.hasOwn(ctx.checks, name) || !check) return { kind: 'error', reason: 'Unapproved check' };
+      const exit = await (ctx.command ?? runProcess)({ ...check, cwd }, signal, hooks);
+      if (exit.state === 'recovery-required') throw Error('recovery-required');
+      signal.throwIfAborted();
+      if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };
+      if (exit.code !== 0) return { kind: 'checked', id: action.id, snapshot: before.tree,
+        passed: false, summary: `${name} failed (exit ${exit.code}); reproduce with the approved check` };
+      evidence.push(`${name} passed`);
+    }
+    return { kind: 'checked', id: action.id, snapshot: before.tree, passed: true,
+      summary: evidence.join('; ') || 'No checks configured' };
+  }
+  const final = action.kind === 'final-review';
+  const scope = final ? { tasks: state.plan.tasks, completion: state.plan.completion } : {
+    requirements: state.task!.requirements, acceptance: state.task!.acceptance, paths: state.task!.scope,
+  };
+  const context = { ...scope, feedback: action.feedback, evidence: 'evidence' in action ? action.evidence : undefined };
+  const prompt = `${action.instructions}\n${JSON.stringify(context)}\nWorkspace diff:\n${before.diff}`;
+  const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
+  return { kind: 'result', result, snapshot: before.tree };
+}
+
+async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 | null> {
+  const prior = await ctx.store.read();
+  if (ctx.start) {
+    const { ws, state } = ctx.start;
+    if (prior && (prior.phase !== 'complete' || prior.state.plan.runId === state.plan.runId)) throw Error('Existing run; use resume');
+    return { version: 1, ws, state, phase: 'ready', reservations: [], touched: {}, head: ws.baseline, policyDigest };
+  }
+  if (!prior || !ctx.resume) throw Error('No checkpoint to resume');
+  if (prior.policyDigest !== policyDigest) throw Error('Approved check or resource policy changed');
+  const snapshot = await inspect(prior.ws, base(prior.state, prior.ws));
+  const process = prior.child ? await processStatus(prior.child.pid) :
+    prior.phase === 'running' && prior.intent && prior.intent.kind !== 'checkpoint' ? 'unknown' : 'clear';
+  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process });
+  if (!('proposed' in proposal)) throw Error(proposal.reason);
+  if (!await ctx.resume.confirm(proposal)) return null;
+  return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head,
+    intent: undefined, child: undefined, reason: undefined };
+}
+
+export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State> {
+  const lease = await ctx.store.claim();
+  try {
+    const policy = createHash('sha256').update(JSON.stringify([ctx.resources,ctx.checks])).digest('hex');
+    const loaded = await loadRun(ctx, policy);
+    if (!loaded) return (await ctx.store.read())!.state;
+    let record: RecordV1 = loaded;
+    async function save(patch: Partial<RecordV1>) {
+      record = { ...record, ...patch };
+      await ctx.store.save(lease, record);
+    }
+    await save({});
+    while (true) {
+      const { state, ws } = record;
+      const action = next(state);
+      if (action.kind === 'complete' || action.kind === 'blocked') {
+        await save({ phase: action.kind, reason: state.reason });
+        return state;
+      }
+      if (signal.aborted) { await save({ phase: 'paused' }); return state; }
+      const final = action.kind === 'final-review' || action.kind === 'final-check';
+      const baseline = final ? ws.baseline : base(state, ws);
+      const before = await inspect(ws, baseline);
+      if (before.head !== record.head || before.tree !== state.snapshot) {
+        await save({ phase: 'interrupted', reason: 'Workspace changed between stages' });
+        return state;
+      }
+      if (signal.aborted) { await save({ phase: 'paused' }); return state; }
+      const id = 'key' in action ? action.key.attemptId : action.id;
+      if (record.reservations.includes(id)) throw Error('Assignment already reserved');
+      await save({ phase: 'running', intent: { id, kind: action.kind, head: before.head, tree: before.tree },
+        reservations: 'key' in action ? [...record.reservations, id] : record.reservations });
+      let outcome: Outcome;
+      let after: Snapshot;
+      try {
+        outcome = await execute(ctx, record, action, before, signal, { onSpawn: child => save({ child }) });
+        after = await inspect(ws, baseline);
+      } catch (error) {
+        const uncertain = error instanceof Error && error.message.includes('recovery-required');
+        if (uncertain || action.kind === 'checkpoint' || signal.aborted) {
+          await save({ phase: uncertain || action.kind === 'checkpoint' ? 'interrupted' : 'paused',
+            reason: uncertain ? 'Unverified process cleanup' : 'Interrupted action' });
+          return state;
+        }
+        outcome = { kind: 'error', reason: `${action.kind} failed; inspect provider, executable or workspace` };
+        after = before;
+      }
+      if (action.kind === 'implement' && outcome.kind === 'result') {
+        outcome = after.paths.every(path => inScope(path, state.task!.scope)) ? { ...outcome, snapshot: after.tree }
+          : { kind: 'error', reason: 'Worker changed unapproved paths' };
+      } else if (after.tree !== before.tree || (action.kind === 'checkpoint'
+        ? outcome.kind !== 'saved' || outcome.commit !== after.head : before.head !== after.head)) {
+        await save({ phase: 'interrupted', reason: 'Workspace changed during verification' });
+        return state;
+      }
+      const updated = apply(state, outcome);
+      const touched = action.kind === 'checkpoint' ? { ...record.touched, [action.taskId]: before.paths } : record.touched;
+      await save({ state: updated, head: after.head, phase: 'ready', touched, intent: undefined, child: undefined,
+        lastResult: outcome.kind === 'result' ? outcome.result.decision : outcome.kind });
+    }
+  } finally { await ctx.store.release(lease); }
+}

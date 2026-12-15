@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 
 export type ProcessSpec = { executable: string; argv: string[]; cwd: string; stdin?: string };
 export type ProcessHooks = {
-  onSpawn?: (identity: { pid: number; startedAt: number }) => void;
+  onSpawn?: (identity: { pid: number; startedAt: number }) => void | Promise<void>;
   onStdout?: (chunk: Buffer) => void;
   onStderr?: (chunk: Buffer) => void;
 };
@@ -40,6 +40,14 @@ async function windowsTree(roots: Set<number>): Promise<Set<number>> {
 function groupAlive(pid: number) {
   try { process.kill(-pid, 0); return true; }
   catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; }
+}
+
+export async function processStatus(pid: number): Promise<'clear' | 'alive' | 'unknown'> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return 'unknown';
+  try {
+    const alive = windows ? (await windowsTree(new Set([pid]))).size > 0 : groupAlive(pid);
+    return alive ? 'alive' : 'clear';
+  } catch { return 'unknown'; }
 }
 
 async function stopTree(child: ChildProcess, roots: Set<number>): Promise<boolean> {
@@ -93,8 +101,8 @@ export async function runProcess(spec: ProcessSpec, signal: AbortSignal, hooks: 
   signal.addEventListener('abort', cancel, { once: true });
   if (child.pid) {
     roots.add(child.pid);
-    try { hooks.onSpawn?.({ pid: child.pid, startedAt }); } catch (error) { fail(error); }
-    child.stdin.end(spec.stdin);
+    try { await hooks.onSpawn?.({ pid: child.pid, startedAt }); } catch (error) { fail(error); }
+    if (!stopping) child.stdin.end(spec.stdin);
   }
   await closed;
   signal.removeEventListener('abort', cancel);

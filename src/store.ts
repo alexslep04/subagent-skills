@@ -12,6 +12,7 @@ export type RecordV1 = {
   state: State;
   phase: 'ready' | 'running' | 'paused' | 'interrupted' | 'blocked' | 'complete';
   head: string;
+  policyDigest?: string;
   reservations: string[];
   touched: Record<string, string[]>;
   intent?: { id: string; kind: string; tree: string; head: string };
