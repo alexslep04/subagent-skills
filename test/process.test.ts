@@ -5,7 +5,19 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { launch, type Job } from '../src/pi.ts';
-import { runProcess } from '../src/process.ts';
+import { runProcess, verifyWindowsExit } from '../src/process.ts';
+
+test('Windows cleanup rechecks transient survivors and tracks every observed descendant', async () => {
+  let calls = 0;
+  assert.equal(await verifyWindowsExit(new Set([10]), async roots => {
+    if (++calls === 1) return new Set([11]);
+    assert.ok(roots.has(10) && roots.has(11));
+    return new Set();
+  }),true);
+  assert.equal(calls,2);
+  assert.equal(await verifyWindowsExit(new Set([10]),async () => new Set([11])),false);
+  assert.equal(await verifyWindowsExit(new Set([10]),async () => { throw Error('CIM unavailable'); }),false);
+});
 
 const script = fileURLToPath(new URL('./fixtures/child.mjs', import.meta.url));
 async function fixture(t: TestContext): Promise<Job> {

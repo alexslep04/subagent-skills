@@ -37,6 +37,18 @@ async function windowsTree(roots: Set<number>): Promise<Set<number>> {
   return found;
 }
 
+// A first inventory can still see processes exiting after the parent closed.
+// Recheck once, retaining all observed descendants even if their parent exits.
+export async function verifyWindowsExit(roots: Set<number>, inventory = windowsTree) {
+  try {
+    const remaining = await inventory(roots);
+    if (!remaining.size) return true;
+    for (const pid of remaining) roots.add(pid);
+    await sleep(100);
+    return (await inventory(roots)).size === 0;
+  } catch { return false; }
+}
+
 function groupAlive(pid: number) {
   try { process.kill(-pid, 0); return true; }
   catch (e) { return (e as NodeJS.ErrnoException).code !== 'ESRCH'; }
@@ -109,7 +121,7 @@ export async function runProcess(spec: ProcessSpec, signal: AbortSignal, hooks: 
   if (!child.pid) throw failure ?? Error('Child did not start');
   const exit = { code: child.exitCode, signal: child.signalCode };
   const stopped = stopping ? await stopping : true;
-  const empty = windows ? await windowsTree(roots).then(tree => tree.size === 0, () => false) : !groupAlive(child.pid);
+  const empty = windows ? await verifyWindowsExit(roots) : !groupAlive(child.pid);
   if (!stopped || !empty) return { ...exit, state: 'recovery-required' };
   if (failure && !signal.aborted) throw failure;
   return { ...exit, state: signal.aborted ? 'cancelled' : 'exited' };
