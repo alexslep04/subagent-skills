@@ -1,0 +1,84 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+export type Workspace = { root: string; path: string; branch: string; baseline: string };
+export type Snapshot = { base: string; head: string; tree: string; paths: string[]; diff: string };
+
+async function git(cwd: string, args: string[], index?: string) {
+  const env = { ...process.env };
+  for (const name of ['GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE','GIT_PREFIX']) delete env[name];
+  if (index) env.GIT_INDEX_FILE = index;
+  const result = await exec('git', ['--literal-pathspecs', ...args], {
+    cwd, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  });
+  return result.stdout;
+}
+async function rev(path: string, ref: string) {
+  return (await git(path, ['rev-parse', '--verify', '--end-of-options', ref])).trim();
+}
+export async function commonDirectory(root: string) {
+  return realpath((await git(root, ['rev-parse','--path-format=absolute','--git-common-dir'])).trim());
+}
+export async function openWorkspace(root: string, runId: string): Promise<Workspace> {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(runId)) throw Error('Invalid run ID');
+  root = await realpath((await git(root, ['rev-parse','--show-toplevel'])).trim());
+  const baseline = await rev(root, 'HEAD^{commit}').catch(() => { throw Error('A committed baseline is required'); });
+  if (await git(root, ['status','--porcelain','--untracked-files=all'])) throw Error('A clean source is required');
+  const branch = `orchestrate/${runId}`;
+  const path = join(dirname(root), `${basename(root)}-orchestrate-${runId}`);
+  await git(root, ['worktree','add','-b',branch,path,baseline]);
+  return { root, path, branch, baseline };
+}
+
+export function inScope(path: string, scope: string[]) {
+  return scope.some(entry => entry !== '' && (entry === path || path.startsWith(entry.replace(/\/$/, '') + '/')));
+}
+
+export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) throw Error('Invalid Git baseline');
+  const path = ws.path;
+  const [branch, head, source, linked] = await Promise.all([
+    git(path, ['branch','--show-current']), rev(path, 'HEAD'), commonDirectory(ws.root), commonDirectory(path),
+  ]);
+  if (branch.trim() !== ws.branch || source !== linked) throw Error('Workspace or branch changed');
+  await git(path, ['merge-base','--is-ancestor',base,head]);
+  const dir = await mkdtemp(join(tmpdir(), 'orchestrate-index-'));
+  const index = join(dir, 'index');
+  try {
+    await git(path, ['read-tree',head], index);
+    await git(path, ['add','--all','--','.'], index);
+    const tree = (await git(path, ['write-tree'], index)).trim();
+    const diffArgs = ['diff','--no-renames','--no-ext-diff','--no-textconv'];
+    const [names, diff] = await Promise.all([
+      git(path, [...diffArgs,'--name-only','-z',base,tree,'--']),
+      git(path, [...diffArgs,'--binary',base,tree,'--']),
+    ]);
+    return { base, head, tree, paths: names.split('\0').filter(Boolean), diff };
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
+export async function checkpoint(ws: Workspace, approved: Snapshot, scope: string[]): Promise<string> {
+  const { head, tree, paths } = await inspect(ws, approved.base);
+  if (head !== approved.head || tree !== approved.tree) throw Error('Reviewed snapshot changed');
+  if (!paths.every(path => inScope(path, scope))) throw Error('Change outside approved scope');
+  const headTree = await rev(ws.path, 'HEAD^{tree}');
+  const staged = (await git(ws.path, ['write-tree'])).trim();
+  if (staged !== headTree && staged !== tree) throw Error('Unreviewed staged content');
+  if (headTree === tree) return head;
+  const changed = (await git(ws.path, ['diff','--no-renames','--name-only','-z',head,tree,'--'])).split('\0').filter(Boolean);
+  if (!changed.every(path => inScope(path, scope))) throw Error('Unapproved scope relative to worker commit');
+  await git(ws.path, ['add','--all','--',...changed]);
+  if ((await git(ws.path, ['write-tree'])).trim() !== tree || await rev(ws.path, 'HEAD') !== head) {
+    throw Error('Snapshot changed during staging');
+  }
+  await git(ws.path, ['commit','-m',`Checkpoint ${ws.branch} ${tree.slice(0,12)}`]);
+  const commit = await rev(ws.path, 'HEAD');
+  if (await rev(ws.path, `${commit}^{tree}`) !== tree || await rev(ws.path, `${commit}^`) !== head) {
+    throw Error('Checkpoint changed; recovery required');
+  }
+  return commit;
+}
