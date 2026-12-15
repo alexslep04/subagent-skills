@@ -101,7 +101,7 @@ try {
       const response = {type:'extension_ui_response',id:e.id};
       if (e.method==='confirm') response.confirmed = true;
       else if (e.method==='editor') { failure=Error('Unexpected JSON editor'); response.cancelled=true; }
-      else if (e.method==='select') response.value=['Accept',guided ? 'Recommend' : 'Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
+      else if (e.method==='select') response.value=['Resume','Accept',guided ? 'Recommend' : 'Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
       else if (e.method==='input') response.value=source;
       else continue;
       send(response);

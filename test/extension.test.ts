@@ -8,7 +8,7 @@ import { register } from '../extensions/orchestrate.ts';
 import { openStore } from '../src/store.ts';
 import type { RunContext } from '../src/run.ts';
 import { initial } from '../src/loop.ts';
-import { render } from '../src/view.ts';
+import { render, resumeSummary } from '../src/view.ts';
 
 const model = { provider: 'fixture', id: 'agent', name: 'Demo', reasoning: false };
 const draft = { tasks: [{ id: 'one', requirements: 'test', acceptance: ['works'], dependsOn: [],
@@ -196,6 +196,47 @@ for (const stop of ['pause','reload','new','quit']) test(`responsive while worki
   }
   assert.match(reopened.notes.join(' '), /changed/i);
   assert.equal((await f.store.read())?.phase, 'paused');
+});
+
+test('resume summarizes a failed review, hides the diff until requested and cancels without relaunch', { timeout: 20000 }, async t=>{
+  const f=await fixture(t);
+  const p=f.session(async job=>{
+    if (job.key.stage!=='implement') throw Error('failure');
+    await writeFile(join(job.cwd,'one.txt'),'PRIVATE_DIFF');
+    return {key:job.key,decision:'done',evidence:[]};
+  });
+  await p.command('setup');
+  await p.command(`start ${f.source}`);
+  for (let i=0;i<150 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,50));
+  const before=(await f.store.read())!;
+  assert.equal(before.retryReview,'review');
+  const screens:string[]=[];
+  const session=f.session(async()=>{ throw Error('Unexpected relaunch'); });
+  session.ctx.ui.select=async (title,options)=>{
+    screens.push(title);
+    const action=['View details','Back','Cancel'][screens.length-1] ?? 'Cancel';
+    assert.ok(options.includes(action));
+    return action;
+  };
+  await session.command('resume');
+  for (let i=0;i<100 && !session.notes.length;i++) await new Promise(r=>setTimeout(r,50));
+  assert.equal(screens.length,3,session.notes.join(' '));
+  assert.equal(screens[0],screens[2]);
+  assert.match(screens[0]!,/Task 1\/1.*one/);
+  assert.match(screens[0]!,/retry review/i);
+  assert.match(screens[0]!,/fixture\/agent/);
+  assert.doesNotMatch(screens[0]!,/PRIVATE_DIFF|diff --git|\[\]|fallback|architect|Last result/);
+  assert.ok(screens[0]!.length<300);
+  const edits=resumeSummary(before,{kind:'inspect',reason:'Keep edits and repeat checks and review?',
+    proposed:{...before.state,phase:'check'},changed:['one.txt'],affected:['one'],invalidated:['checks','review']});
+  assert.match(edits,/Changed: one.txt/);
+  assert.match(edits,/Affected tasks: one/);
+  assert.match(edits,/Repeat: checks, review/);
+  assert.match(session.notes.at(-1)!,/Resume cancelled/);
+  assert.ok(screens[1]!.includes(before.ws.path));
+  assert.match(screens[1]!,/PRIVATE_DIFF/);
+  assert.deepEqual(await f.store.read(),before);
+  assert.equal(f.calls(),0);
 });
 
 test('widget shows task, phase and model but not raw evidence, prompts or reasons', () => {

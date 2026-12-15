@@ -10,7 +10,7 @@ import { prepare, type Approval } from '../src/prepare.ts';
 import { ensureGit, requireReady } from '../src/readiness.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
-import { clean, label, render, status, validationSummary, type SafeEvent } from '../src/view.ts';
+import { clean, label, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
 
 const actions = ['setup','validate','start','status','pause','resume'];
 const widget = 'subagent-skills';
@@ -58,10 +58,18 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
       .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
     run.resume = { sourceFingerprint: sha(await readFile(cached.path,'utf8')), instructions,
-      confirm: proposal => ui.confirm('Resume this run?', [status(prior), proposal.reason,
-        `Changed: ${JSON.stringify(proposal.changed ?? [])}`, `Affected: ${JSON.stringify(proposal.affected ?? [])}`,
-        `Invalidated: ${JSON.stringify(proposal.invalidated ?? [])}`, settingsSummary(config),
-        ...(proposal.diff ? ['Partial diff (first 2,000 characters; inspect the worktree for full context):', ...proposal.diff.split('\n').map(clean)] : [])].join('\n'), { signal }) };
+      confirm: async proposal => {
+        if (!('proposed' in proposal)) return false;
+        const summary = resumeSummary(prior,proposal);
+        while (!signal.aborted) {
+          const choice = await ui.select(summary,['Resume','View details','Cancel'],{signal});
+          if (choice !== 'View details') return choice === 'Resume' && !signal.aborted;
+          const details = [status(prior),proposal.reason,...resumeImpact(proposal),settingsSummary(config)];
+          if (proposal.diff) details.push('Diff preview (up to 2,000 characters):',...proposal.diff.split('\n').map(clean));
+          if (await ui.select(details.join('\n'),['Back','Cancel'],{signal}) !== 'Back') return false;
+        }
+        return false;
+      } };
     return run;
   }
   const path = await chooseFile(ctx, arg, cached?.path);
@@ -156,7 +164,7 @@ function monitor(ctx: Context, run: RunContext, signal: AbortSignal) {
     show(signal.aborted ? 'pausing' : record.child ? 'child started' : state.phase);
   } };
   return drive({ ...run, store: observed, onActivity: activity }, signal)
-    .then(async () => ctx.ui.notify(status(await store.read())))
+    .then(async () => ctx.ui.notify(run.resume && !state ? 'Resume cancelled. No work started.' : status(await store.read())))
     .finally(() => { clearInterval(timer); ctx.ui.setWidget(widget,undefined); });
 }
 

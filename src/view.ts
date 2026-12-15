@@ -1,6 +1,7 @@
 import { basename } from 'node:path';
 import { next, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
+import type { Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -42,6 +43,42 @@ export function validationSummary(plan: Plan, path: string, source: string, sett
     }
   }
   return lines.join('\n');
+}
+
+type Resume = Extract<Recovery, { proposed: State }>;
+
+export function resumeImpact(proposal: Resume, compact = false) {
+  const lines: string[] = [];
+  function add(label: string, values?: string[] | 'unknown') {
+    if (!values?.length) return;
+    const list = values === 'unknown' ? values : values.map(clean).join(', ');
+    lines.push(`${label}: ${compact ? brief(list) : list}`);
+  }
+  add('Changed',proposal.changed);
+  add('Affected tasks',proposal.affected);
+  add('Repeat',proposal.invalidated);
+  return lines;
+}
+
+export function resumeSummary(prior: RecordV1, proposal: Resume) {
+  const state = proposal.proposed;
+  const action = next(state);
+  const title = state.task ? `Task ${state.history.length+1}/${state.plan.tasks.length} · ${brief(state.task.id,40)}` : 'Final verification';
+  const retryReview = prior.phase === 'blocked' && (action.kind === 'review' || action.kind === 'final-review');
+  const lines = [`Resume · ${title}`];
+  if (retryReview) {
+    lines.push(action.kind === 'review' ? 'Retry review' : 'Retry final review',
+      'Unchanged since verification. Only the reviewer will restart.');
+  } else {
+    lines.push(clean(proposal.reason));
+  }
+  if ('model' in action) {
+    const role = action.kind !== 'implement' ? 'Reviewer' : action.role === 'fallback' ? 'Fallback' : 'Worker';
+    lines.push(`${role}: ${label(action.model)}`);
+  } else if ('checks' in action) {
+    lines.push(`Checks: ${brief(action.checks.join(', ') || 'none')}`);
+  } else if (action.kind === 'checkpoint') lines.push('Next: save the approved local checkpoint.');
+  return [...lines,...resumeImpact(proposal,true)].join('\n');
 }
 
 export function render(state: State, events: SafeEvent[]): string[] {
