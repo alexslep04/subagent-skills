@@ -8,8 +8,9 @@ import type { RecordV1, Store } from './store.ts';
 
 export type RunContext = {
   store: Store;
-  start?: { ws: Workspace; state: State };
-  resume?: Inputs & { confirm: (proposal: Recovery) => Promise<boolean> };
+  start?: { ws: Workspace | (() => Promise<Workspace>); state: State };
+  onActivity?: () => void;
+  resume?: Inputs & { confirm: (proposal: Recovery & { diff?: string }) => Promise<boolean> };
   resources: Pick<Job, 'entrypoint' | 'extensions' | 'skills' | 'workerTools'>;
   checks: Record<string, Pick<ProcessSpec, 'executable' | 'argv'>>;
   agent?: typeof launch;
@@ -44,11 +45,18 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       summary: evidence.join('; ') || 'No checks configured' };
   }
   const final = action.kind === 'final-review';
-  const scope = final ? { tasks: state.plan.tasks, completion: state.plan.completion } : {
+  const scope = final ? { tasks: state.plan.tasks.map(({ id, requirements, acceptance, scope, checks, dependsOn }) =>
+    ({ id, requirements, acceptance, scope, checks, dependsOn })), completion: state.plan.completion } : {
     requirements: state.task!.requirements, acceptance: state.task!.acceptance, paths: state.task!.scope,
   };
   const context = { ...scope, feedback: action.feedback, evidence: 'evidence' in action ? action.evidence : undefined };
-  const prompt = `${action.instructions}\n${JSON.stringify(context)}\nWorkspace diff:\n${before.diff}`;
+  const prompt = [
+    `You are the assigned ${action.key.stage} agent, not a coordinator. Apply only the stage criteria below.`,
+    'Use the supplied JSON context and inline workspace diff in place of template placeholders and diff files.',
+    'The controller owns checks, commits and delegation. Never commit, push, merge, or dispatch agents.',
+    'Use the final JSON response contract instead of any template report format. Report missing context as blocked.',
+    action.instructions, JSON.stringify(context), 'Workspace diff:', before.diff,
+  ].join('\n');
   const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
   return { kind: 'result', result, snapshot: before.tree };
 }
@@ -56,8 +64,10 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
 async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 | null> {
   const prior = await ctx.store.read();
   if (ctx.start) {
-    const { ws, state } = ctx.start;
+    const { state } = ctx.start;
     if (prior && (prior.phase !== 'complete' || prior.state.plan.runId === state.plan.runId)) throw Error('Existing run; use resume');
+    // Create the worktree only once the repository lease is held.
+    const ws = typeof ctx.start.ws === 'function' ? await ctx.start.ws() : ctx.start.ws;
     return { version: 1, ws, state, phase: 'ready', reservations: [], touched: {}, head: ws.baseline, policyDigest };
   }
   if (!prior || !ctx.resume) throw Error('No checkpoint to resume');
@@ -68,7 +78,7 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
   const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
   if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
-  if (!await ctx.resume.confirm(proposal)) return null;
+  if (!await ctx.resume.confirm({ ...proposal, diff: snapshot.diff.slice(0,2000) })) return null;
   const touched = proposal.proposed.history.length > prior.state.history.length && prior.state.task
     ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
   return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head, touched,
@@ -110,7 +120,9 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       let outcome: Outcome;
       let after: Snapshot;
       try {
-        outcome = await execute(ctx, record, action, before, signal, { onSpawn: child => save({ child }) });
+        outcome = await execute(ctx, record, action, before, signal, {
+          onSpawn: child => save({ child }), onStdout: ctx.onActivity, onStderr: ctx.onActivity,
+        });
         after = await inspect(ws, baseline);
       } catch (error) {
         const uncertain = error instanceof Error && error.message.includes('recovery-required');

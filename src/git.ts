@@ -23,10 +23,15 @@ async function rev(path: string, ref: string) {
 export async function commonDirectory(root: string) {
   return realpath((await git(root, ['rev-parse','--path-format=absolute','--git-common-dir'])).trim());
 }
-export async function openWorkspace(root: string, runId: string): Promise<Workspace> {
+export async function startingPoint(root: string) {
+  const head = await rev(root, 'HEAD^{commit}').catch(() => { throw Error('A committed baseline is required'); });
+  return { head, tree: await rev(root, `${head}^{tree}`) };
+}
+export async function openWorkspace(root: string, runId: string, expectedHead?: string): Promise<Workspace> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(runId)) throw Error('Invalid run ID');
   root = await realpath((await git(root, ['rev-parse','--show-toplevel'])).trim());
-  const baseline = await rev(root, 'HEAD^{commit}').catch(() => { throw Error('A committed baseline is required'); });
+  const { head: baseline } = await startingPoint(root);
+  if (expectedHead && baseline !== expectedHead) throw Error('Branch changed after approval');
   if (await git(root, ['status','--porcelain','--untracked-files=all'])) throw Error('A clean source is required');
   const branch = `orchestrate/${runId}`;
   const path = join(dirname(root), `${basename(root)}-orchestrate-${runId}`);

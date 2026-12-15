@@ -1,0 +1,198 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
+import { openWorkspace, startingPoint } from '../src/git.ts';
+import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
+import { initial, type State } from '../src/loop.ts';
+import { prepare, type Approval } from '../src/prepare.ts';
+import { drive, type RunContext } from '../src/run.ts';
+import { openStore, type Store } from '../src/store.ts';
+import { clean, label, render, status, type SafeEvent } from '../src/view.ts';
+
+const actions = ['setup','validate','start','status','pause','resume'];
+const widget = 'subagent-skills';
+const pauseMessage = 'Run /orchestrate pause before changing the workspace.';
+type Saved = Approval & { path: string };
+type Options = { data: string; agent?: RunContext['agent'] };
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+
+async function chooseFile(ctx: Context, explicit: string, previous?: string) {
+  if (explicit) return resolve(ctx.cwd, explicit);
+  const paths = new Set(previous ? [previous] : []);
+  for (const dir of ['docs/superpowers/plans','docs/plans','plans','.']) {
+    const files = await readdir(join(ctx.cwd,dir), { withFileTypes:true }).catch(() => []);
+    for (const item of files) if (item.isFile() && /\.(md|json)$/i.test(item.name) && (dir !== '.' || /plan/i.test(item.name))) {
+      paths.add(join(ctx.cwd, dir, item.name));
+    }
+  }
+  const other = 'Enter a path…';
+  const choice = paths.size ? await ctx.ui.select('Approved plan', [...paths, other]) : other;
+  const path = choice === other ? await ctx.ui.input('Approved Markdown or JSON plan path') : choice;
+  if (!path) throw Error('Plan selection cancelled');
+  return resolve(ctx.cwd,path);
+}
+
+async function execution(ctx: Context, options: Options, store: Store, action: string, arg: string, signal: AbortSignal) {
+  const prior = await store.read();
+  if (action !== 'resume' && prior && prior.phase !== 'complete') throw Error('Unfinished run; use /orchestrate resume');
+  const config = await settings(ctx, options.data, store.dir);
+  const saved = file<Saved>(join(store.dir,'approval.json'));
+  const cached = await saved.read();
+  const resources: RunContext['resources'] = { entrypoint: join(getPackageDir(),'dist','cli.js'),
+    extensions: [], skills: [], workerTools: ['read','grep','find','ls','edit','write','bash'] };
+  const run: RunContext = { resources, agent: options.agent, checks: config.checks, store };
+  const methods = await methodologies(ctx);
+  const ui = ctx.ui;
+  if (action === 'resume') {
+    if (!prior || !cached || cached.plan.runId !== prior.state.plan.runId) throw Error('No matching run checkpoint to resume');
+    if (JSON.stringify(config.roles) !== JSON.stringify(prior.state.roles)) throw Error('Model assignments changed; restore the approved roles');
+    const plan = prior.state.plan;
+    const method = methods.find(m => m.name === plan.methodology);
+    if (!method && plan.methodology !== 'plan-only') throw Error('Selected methodology unavailable');
+    const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
+      .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
+    run.resume = { sourceFingerprint: sha(await readFile(cached.path,'utf8')), instructions,
+      confirm: proposal => ui.confirm('Resume this run?', [status(prior), proposal.reason,
+        `Changed: ${JSON.stringify(proposal.changed ?? [])}`, `Affected: ${JSON.stringify(proposal.affected ?? [])}`,
+        `Invalidated: ${JSON.stringify(proposal.invalidated ?? [])}`, settingsSummary(config),
+        ...(proposal.diff ? ['Partial diff (first 2,000 characters; inspect the worktree for full context):', ...proposal.diff.split('\n').map(clean)] : [])].join('\n'), { signal }) };
+    return run;
+  }
+  const path = await chooseFile(ctx, arg, cached?.path);
+  const source = await readFile(path,'utf8');
+  const { head, tree } = await startingPoint(ctx.cwd);
+  const reuse = cached?.path === path && cached.plan.runId !== prior?.state.plan.runId ? cached : undefined;
+  const plan = await prepare({ source, format: /\.json$/i.test(path) ? 'structured' : 'markdown',
+    runId: reuse?.plan.runId ?? randomUUID(), baseline: tree, cached: reuse,
+    settings: config, resources: methods, active: models(ctx).active,
+    choose: async ({ suggested, available }) => (await ui.select('Confirm methodology',
+      [suggested,...available.filter(m => m !== suggested)], { signal })) ?? null,
+    consent: (model,method) => ui.confirm('Prepare execution?', `Send ${path} and approved check IDs to ${label(model)}? Method: ${method}`, { signal }),
+    translate: (model,prompt) => infer(ctx,model,prompt,signal),
+    approve: candidate => ui.confirm('Approve task mapping?', [
+      `Source: ${path} · ${candidate.methodology}`, ...candidate.instructions.map(i => i.path),
+      ...candidate.tasks.map(t => `${t.id} ← ${t.dependsOn.join(', ') || 'ready'}: ${t.requirements}\n  ${t.scope.join(', ')} · ${t.acceptance.join('; ')} · checks: ${t.checks.join(', ')}`),
+      `Completion: ${candidate.completion.join('; ')} · checks: ${candidate.finalChecks.join(', ')} · branch review: ${candidate.finalReview ? 'yes' : 'no'}`,
+      settingsSummary(config),
+    ].map(clean).join('\n'), { signal }),
+    save: async approval => {
+      const lease = await store.claim();
+      try {
+        const current = await store.read();
+        if (current && current.phase !== 'complete') throw Error('Another execution started');
+        await saved.save({ ...approval, path });
+      } finally { await store.release(lease); }
+    },
+  });
+  if (action === 'validate') {
+    ui.notify(`Validated ${plan.tasks.length} tasks · ${plan.methodology}. No work started.`);
+    return;
+  }
+  const branch = `orchestrate/${plan.runId}`;
+  if (!await ui.confirm('Start autonomous development?', [
+    `${path} · ${plan.methodology} · ${plan.tasks.length} tasks`, `New branch: ${branch} at ${head}`,
+    `Scope: ${plan.tasks.flatMap(t => t.scope).join(', ')}`, settingsSummary(config),
+    `Stage instructions: ${plan.instructions.map(i => i.path).join(', ') || 'approved plan and built-in defaults'}. No automatic context files.`,
+    `Worker tools: ${resources.workerTools.join(', ')}. Reviewer: read, grep, find, ls.`,
+    'Checks and worker shell have your OS permissions. A linked worktree is not a sandbox.',
+  ].join('\n'), { signal })) return;
+  run.start = { state: initial(plan,config.roles), ws: async () => {
+    signal.throwIfAborted();
+    const approved = await saved.read();
+    if (approved?.path !== path || JSON.stringify(approved.plan) !== JSON.stringify(plan) ||
+        sha(await readFile(path,'utf8')) !== plan.sourceFingerprint) {
+      throw Error('Approval or plan changed; validate again');
+    }
+    return openWorkspace(ctx.cwd,plan.runId,head);
+  } };
+  return run;
+}
+
+function monitor(ctx: Context, run: RunContext, signal: AbortSignal) {
+  const store = run.store;
+  let last = Date.now();
+  let state: State | undefined;
+  let events: SafeEvent[] = [];
+  const activity = () => { last = Date.now(); };
+  function show(event: SafeEvent) {
+    if (!state) return;
+    if (events.at(-1) !== event) events = [...events.slice(-2), event];
+    ctx.ui.setWidget(widget, render(state, events));
+  }
+  const timer = setInterval(() => {
+    if (Date.now() - last >= 60_000) show('awaiting activity');
+  }, 10_000);
+  timer.unref();
+  const observed: Store = { ...store, async save(lease, record) {
+    await store.save(lease, record);
+    state = record.state;
+    activity();
+    show(signal.aborted ? 'pausing' : record.child ? 'child started' : state.phase);
+  } };
+  return drive({ ...run, store: observed, onActivity: activity }, signal)
+    .then(async () => ctx.ui.notify(status(await store.read())))
+    .finally(() => { clearInterval(timer); ctx.ui.setWidget(widget,undefined); });
+}
+
+function message(error: unknown) {
+  if (!(error instanceof Error) || 'cmd' in error) return 'Operation failed. Inspect Git state and permissions.';
+  if (error.name === 'AbortError') return 'Cancelled';
+  return clean(error.message).slice(0,400);
+}
+export function register(pi: ExtensionAPI, options: Options) {
+  let active: { controller: AbortController; finished: Promise<void> } | undefined;
+  let pending: AbortController | undefined;
+  async function stop() {
+    pending?.abort();
+    active?.controller.abort();
+    await active?.finished;
+  }
+  pi.on('session_shutdown', stop);
+  pi.on('session_start', async (_,ctx) => {
+    if (!ctx.hasUI) return;
+    try {
+      const record = await (await openStore(options.data,ctx.cwd)).read();
+      if (record && record.phase !== 'complete') ctx.ui.notify('Unfinished run. Inspect /orchestrate status before /orchestrate resume.');
+    } catch { /* Non-repository sessions remain usable. Commands report errors explicitly. */ }
+  });
+  pi.on('input', (_,ctx) => {
+    if (active) { ctx.ui.notify(pauseMessage,'warning'); return { action:'handled' }; }
+  });
+  pi.on('user_bash', () => {
+    if (active) return { result: { output: pauseMessage, exitCode:1, cancelled:true, truncated:false } };
+  });
+  pi.on('tool_call', () => { if (active) return { block:true, reason:pauseMessage, terminate:true }; });
+  pi.registerCommand('orchestrate', {
+    description: 'Configure and run an approved development plan',
+    getArgumentCompletions: prefix => actions.filter(a => a.startsWith(prefix)).map(value => ({ value, label:value })),
+    async handler(args,ctx) {
+      if (!ctx.hasUI) throw Error('Orchestration requires interactive Pi or RPC');
+      const action = args.trim().split(/\s+/,1)[0] ?? '';
+      const arg = args.trim().slice(action.length).trim();
+      if (!actions.includes(action)) return ctx.ui.notify(`/orchestrate ${actions.join(' | ')}`);
+      if (action === 'pause') {
+        if (!active) return ctx.ui.notify('No execution owned by this session.');
+        await stop(); return;
+      }
+      const controller = new AbortController();
+      try {
+        if (action === 'status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read()));
+        if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active. Pause it first.', 'warning');
+        pending = controller;
+        const store = await openStore(options.data,ctx.cwd);
+        if (action === 'setup') return await configure(ctx,options.data,store.dir,controller.signal);
+        const run = await execution(ctx,options,store,action,arg,controller.signal);
+        if (!run || controller.signal.aborted) return;
+        const finished = monitor(ctx,run,controller.signal)
+          .catch(e => ctx.ui.notify(message(e),'error'))
+          .finally(() => { active = undefined; });
+        active = { controller, finished };
+      } catch (error) { ctx.ui.notify(message(error),'error'); }
+      finally { if (pending === controller) pending = undefined; }
+    },
+  });
+}
+export default function orchestrate(pi: ExtensionAPI) {
+  register(pi, { data: join(getAgentDir(),widget) });
+}

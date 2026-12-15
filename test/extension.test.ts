@@ -1,0 +1,125 @@
+import assert from 'node:assert/strict';
+import test, { type TestContext } from 'node:test';
+import { join } from 'node:path';
+import { writeFile } from 'node:fs/promises';
+import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import { git, repo } from './fixtures/repo.ts';
+import { register } from '../extensions/orchestrate.ts';
+import { openStore } from '../src/store.ts';
+import type { RunContext } from '../src/run.ts';
+import { initial } from '../src/loop.ts';
+import { render } from '../src/view.ts';
+
+const model = { provider: 'fixture', id: 'agent', name: 'Demo', reasoning: false };
+const draft = { tasks: [{ id: 'one', requirements: 'test', acceptance: ['works'], dependsOn: [],
+  scope: ['one.txt'], checks: [], implement: 'SECRET_FIXTURE' }], completion: ['done'], finalChecks: [] };
+async function fixture(t: TestContext) {
+  const f = await repo();
+  t.after(f.cleanup);
+  const data = join(f.dir, 'user');
+  const source = join(f.dir, 'input plan.json');
+  await writeFile(source, JSON.stringify(draft));
+  const store = await openStore(data, f.root);
+  let calls = 0;
+  function session(agent?: RunContext['agent']) {
+    type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+    const commands = new Map<string, Handler>();
+    const events = new Map<string, (e: unknown, ctx: ExtensionCommandContext) => unknown>();
+    const notes: string[] = [], widgets: string[][] = [], confirmations: string[] = [];
+    const pi = {
+      registerCommand(name: string, cmd: { handler: Handler }) { commands.set(name, cmd.handler); },
+      on(name: string, fn: (e: unknown, ctx: ExtensionCommandContext) => unknown) { events.set(name, fn); },
+      getCommands: () => [],
+    } as unknown as ExtensionAPI;
+    const ctx = {
+      cwd: f.root, hasUI: true, isIdle: () => true, isProjectTrusted: () => true,
+      model, thinkingLevel: 'off', scopedModels: [], getSystemPromptOptions: () => ({ skills: [] }),
+      modelRegistry: { getAvailable: () => [model], find: () => model,
+        streamSimple: () => { calls++; throw Error('unexpected inference'); } },
+      ui: {
+        select: async (title: string, options: string[]) => {
+          if (options.includes('Accept')) return 'Accept';
+          if (options.includes('Manual')) return 'Manual';
+          if (options.includes('None')) return 'None';
+          if (options.includes('plan-only')) return 'plan-only';
+          return options[0];
+        },
+        editor: async () => '{}', input: async () => source,
+        confirm: async (title: string, body: string) => { confirmations.push(title + ' ' + body); return true; },
+        notify: (msg: string) => notes.push(msg),
+        setWidget: (_: string, lines?: string[]) => { if (lines) widgets.push(lines); },
+      },
+    } as unknown as ExtensionCommandContext;
+    register(pi, { data, agent });
+    return { ctx, commands, notes, widgets, confirmations,
+      command: (args: string) => commands.get('orchestrate')!(args, ctx),
+      event: async (name: string, e = {}) => events.get(name)?.(e,ctx) };
+  }
+  return { ...f, store, session, source, calls: () => calls };
+}
+
+test('one command; missing setup and status do not start inference or create a workspace', async t => {
+  const f = await fixture(t);
+  const p = f.session();
+  assert.deepEqual([...p.commands.keys()], ['orchestrate']);
+  await p.command('status');
+  await p.command('start');
+  assert.match(p.notes.join(' '), /orchestrate setup/);
+  assert.equal(f.calls(), 0);
+  assert.equal(await f.store.read(), null);
+  assert.equal((await git(f.root, 'branch', '--list')).split('\n').length, 1);
+});
+
+for (const stop of ['pause','reload','new','quit']) test(`responsive while working; ${stop} stops and records pause`, { timeout: 20000 }, async t => {
+  const f = await fixture(t);
+  const started = Promise.withResolvers<void>();
+  let launches = 0;
+  const p = f.session(async (_job, signal, hooks) => {
+    launches++;
+    hooks.onStdout?.(Buffer.from('SECRET_FIXTURE'));
+    started.resolve();
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+  });
+  await p.command('setup');
+  await p.command(`validate ${f.source}`);
+  assert.equal(await f.store.read(), null);
+  await p.command(`start ${f.source}`);
+  assert.ok(p.confirmations.some(s => s.includes('orchestrate/') && s.includes('fixture/agent') && s.includes('one.txt')), p.notes.join('\n'));
+  await started.promise;
+  await p.command('start');
+  await p.command('status');
+  assert.ok(p.widgets.flat().join(' ').includes('fixture/agent'));
+  assert.ok(!p.widgets.flat().join(' ').includes('SECRET_FIXTURE'));
+  assert.deepEqual(await p.event('input'), { action: 'handled' });
+  assert.ok((await p.event('user_bash') as { result: unknown }).result);
+  assert.equal(launches, 1);
+  const reader = f.session();
+  await reader.command('status');
+  assert.match(reader.notes.join(' '), /implement/);
+  if (stop === 'pause') await p.command('pause');
+  else await p.event('session_shutdown', { reason: stop });
+  assert.equal((await f.store.read())?.phase, 'paused');
+  assert.notDeepEqual(await p.event('input'), { action: 'handled' });
+  const reopened = f.session();
+  await reopened.event('session_start');
+  assert.match(reopened.notes.join(' '), /resume/);
+  assert.equal(f.calls(), 0);
+  await writeFile(f.source, JSON.stringify({ ...draft, completion: ['new requirement'] }));
+  await reopened.command('resume');
+  for (let i = 0; i < 100 && !reopened.notes.some(n => /changed/i.test(n)); i++) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.match(reopened.notes.join(' '), /changed/i);
+  assert.equal((await f.store.read())?.phase, 'paused');
+});
+
+test('widget shows task, phase and model but not raw evidence, prompts or reasons', () => {
+  const state = initial({ ...draft, tasks: [{ ...draft.tasks[0]!, review: 'SECRET_FIXTURE', reReview: 'check' }],
+    version: 1, runId: 'a', baseline:'tree', methodology:'plan-only', instructions:[], sourceFingerprint:'hash' },
+    { worker: model, reviewer: model });
+  const rendered = render({ ...state, evidence:['SECRET_FIXTURE'], reason:'SECRET_FIXTURE' }, []).join(' ');
+  assert.match(rendered, /0\/1/);
+  assert.match(rendered, /fixture\/agent/);
+  assert.match(rendered, /implement/);
+  assert.doesNotMatch(rendered, /SECRET_FIXTURE/);
+});

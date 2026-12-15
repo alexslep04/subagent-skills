@@ -1,0 +1,132 @@
+// Real Pi CLI + RPC UI, disposable Git repository and scripted local HTTP responses only.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { join, resolve } from 'node:path';
+import { text } from 'node:stream/consumers';
+import { setTimeout as wait } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { getPackageDir } from '@earendil-works/pi-coding-agent';
+import { repo, git } from './repo.ts';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+const cli = join(getPackageDir(), 'dist', 'cli.js');
+const f = await repo();
+const agentDir = join(f.dir,'agent');
+const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  /^(path|pathext|systemroot|windir|comspec|temp|tmp|lang|localappdata|appdata)$/i.test(key)));
+Object.assign(env, { HOME:f.dir, USERPROFILE:f.dir, PI_CODING_AGENT_DIR:agentDir, PI_OFFLINE:'1', NO_PROXY:'127.0.0.1' });
+const options = { cwd:f.root, env, windowsHide:true };
+const method = process.argv[2] ? 'Superpowers' : 'plan-only';
+let requests = 0, reviewer = false, failure;
+const stages = [];
+const server = createServer(async (req,res) => {
+  try {
+    const body = JSON.parse(await text(req));
+    const content = body.messages.find(m=>m.role==='user').content;
+    const prompt = typeof content === 'string' ? content : content.map(p=>p.text).join('');
+    const key = JSON.parse(prompt.match(/with "key":(\{[^\n]+\}) and /)[1]);
+    if (++requests === 1) return; // Keep the first assignment pending until /pause cancels Pi.
+    if (stages.at(-1) !== key.stage) stages.push(key.stage);
+    if (key.stage === 'final') {
+      assert.ok(prompt.includes('+scripted'));
+      assert.ok(!prompt.includes('"reReview":'), 'Final reviewer received unrelated task-stage templates');
+    }
+    const tool = key.stage === 'implement' && !body.messages.some(m=>m.role==='tool');
+    if (key.stage === 'review') {
+      reviewer = true;
+      assert.ok(prompt.includes('+scripted'));
+      assert.ok(body.tools.every(t=>['read','grep','ls','find'].includes(t.function.name)));
+    }
+    const result = key.stage === 'implement' ? {key,decision:'done',evidence:['file written']} : {key,decision:'approved'};
+    const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_write',type:'function',function:{name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})}}]} : {role:'assistant',content:JSON.stringify(result)};
+    res.writeHead(200,{'Content-Type':'text/event-stream'});
+    for (const choice of [{index:0,delta,finish_reason:null},{index:0,delta:{},finish_reason:tool?'tool_calls':'stop'}]) {
+      res.write(`data: ${JSON.stringify({id:'chatcmpl-test',model:'demo',object:'chat.completion.chunk',created:1,choices:[choice]})}\n\n`);
+    }
+    res.end('data: [DONE]\n\n');
+  } catch (e) { failure=e; res.writeHead(400); res.end(); }
+});
+server.listen(0,'127.0.0.1');
+await once(server,'listening');
+let child;
+try {
+  await mkdir(agentDir);
+  const config = { providers: { fixture: { baseUrl:`http://127.0.0.1:${server.address().port}/v1`, api:'openai-completions',apiKey:'dummy',models:[{id:'demo',name:'Demo',reasoning:false,contextWindow:32000,maxTokens:2048}] } } };
+  await writeFile(join(agentDir,'models.json'), JSON.stringify(config));
+  const source = join(f.dir,'plan.json');
+  await writeFile(source, JSON.stringify({tasks:[{id:'one',requirements:'write demo.txt',scope:['demo.txt'],acceptance:['scripted'],dependsOn:[],checks:[]}],completion:['done'],finalChecks:[]}));
+  for (const path of [root,...process.argv.slice(2).map(p=>resolve(p))]) {
+    await promisify(execFile)(process.execPath,[cli,'install',path],{...options,timeout:25000});
+  }
+  child = spawn(process.execPath,[cli,'--mode','rpc','--no-session','--no-mcp','--model','fixture/demo'],options);
+  const send = (msg) => child.stdin.write(JSON.stringify(msg)+'\n');
+  const notes = [], widgets = [];
+  const responses = new Map();
+  let pending = '';
+  child.stderr.on('data',chunk=>process.stderr.write(chunk));
+  child.stdout.setEncoding('utf8').on('data',chunk=>{
+    const rows = (pending+chunk).split('\n'); pending=rows.pop();
+    for (const row of rows) {
+      const e = JSON.parse(row);
+      if (e.type === 'response') { responses.set(e.id,e); continue; }
+      if (e.type !== 'extension_ui_request') continue;
+      if (e.method==='notify') { notes.push(e.message); console.log(e.message); if(e.notifyType==='error') failure=Error(e.message); continue; }
+      if (e.method==='setWidget') { if(e.widgetLines) widgets.push(...e.widgetLines); continue; }
+      const response = {type:'extension_ui_response',id:e.id};
+      if (e.method==='confirm') response.confirmed = true;
+      else if (e.method==='editor') response.value='{}';
+      else if (e.method==='select') response.value=['Accept','Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
+      else if (e.method==='input') response.value=source;
+      else continue;
+      send(response);
+    }
+  });
+  async function until(predicate) {
+    for(let i=0;i<500;i++) {
+      if(failure) throw failure;
+      if(predicate()) return;
+      if(child.exitCode !== null) throw Error('Pi exited early');
+      await wait(60);
+    }
+    throw Error(`Timeout: requests=${requests}, widget=${widgets.at(-1)}, last=${notes.at(-1)}`);
+  }
+  async function command(id, action) {
+    send(action ? {type:'prompt',message:`/orchestrate ${action}`,id} : {type:'get_commands',id});
+    await until(()=>responses.has(id));
+    const r=responses.get(id); assert.ok(r.success,r.error); return r.data;
+  }
+  const {commands} = await command('list');
+  assert.equal(commands.filter(c=>c.name==='orchestrate').length,1);
+  if (process.argv[2]) assert.ok(commands.some(c=>c.name==='skill:subagent-driven-development'));
+  await command('config','setup');
+  await command('plan',`validate ${source}`);
+  assert.ok(notes.some(n=>n.includes(`tasks · ${method}`)));
+  assert.equal(requests,0);
+  await command('start',`start ${source}`);
+  await until(()=>requests===1);
+  await command('status','status');
+  assert.ok(notes.some(n=>n.includes('running')&&n.includes('implement')));
+  assert.ok(widgets.some(w=>w.includes('fixture/demo')));
+  await command('pause','pause');
+  await until(()=>notes.some(n=>n.startsWith('paused')));
+  await command('resume','resume');
+  await until(()=>notes.some(n=>n.startsWith('complete') || n.startsWith('blocked') || n.startsWith('interrupted')));
+  assert.ok(reviewer && notes.some(n=>n.startsWith('complete')));
+  assert.deepEqual(stages,method==='plan-only'?['implement','review']:['implement','review','final']);
+  const branch = await git(f.root,'branch','--format=%(refname:short)','--list','orchestrate/*');
+  assert.equal(await git(f.root,'show',`${branch}:demo.txt`),'scripted');
+  assert.equal(await git(f.root,'status','--porcelain'),'');
+  console.log(`PASS: ${requests} scripted HTTP requests, original unchanged, ${branch}`);
+} finally {
+  if(child && child.exitCode===null) {
+    const closed=once(child,'close'); child.stdin.end();
+    const timer = setTimeout(()=>child.kill('SIGKILL'), 10000);
+    await closed; clearTimeout(timer);
+  }
+  server.closeAllConnections(); server.close();
+  await f.cleanup();
+}
