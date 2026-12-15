@@ -1,0 +1,164 @@
+import type { Binding } from './pi.ts';
+import { matchesKey, type AssignmentKey, type Result } from './protocol.ts';
+
+export type Task = {
+  id: string;
+  dependsOn: string[];
+  requirements: string;
+  acceptance: string[];
+  scope: string[];
+  checks: string[];
+  implement: string;
+  review: string;
+  reReview: string;
+};
+export type Plan = {
+  version: 1;
+  runId: string;
+  baseline: string;
+  sourceFingerprint: string;
+  methodology: string;
+  instructions: { path: string; fingerprint: string }[];
+  tasks: Task[];
+  finalChecks: string[];
+  finalReview?: string;
+  completion: string[];
+};
+export type Roles = {
+  worker: Binding;
+  reviewer: Binding;
+  architect?: Binding;
+  fallback?: Binding;
+  fallbackEnabled?: boolean;
+};
+
+type Assignment = { key: AssignmentKey; model: Binding; instructions: string; feedback: string[] };
+type Local = { id: string; snapshot: string };
+export type Effect =
+  | (Assignment & { kind: 'implement'; taskId: string; role: 'worker' | 'fallback' })
+  | (Assignment & { kind: 'review'; taskId: string; evidence: string[] })
+  | (Assignment & { kind: 'final-review'; evidence: string[] })
+  | (Local & { kind: 'check'; taskId: string; checks: string[] })
+  | (Local & { kind: 'final-check'; checks: string[] })
+  | (Local & { kind: 'checkpoint'; taskId: string })
+  | { kind: 'blocked'; reason: string }
+  | { kind: 'complete' };
+export type Outcome =
+  | { kind: 'result'; result: Result; snapshot: string }
+  | (Local & { kind: 'checked'; passed: boolean; summary: string })
+  | (Local & { kind: 'saved'; commit: string })
+  | { kind: 'error'; reason: string };
+
+// Serializable state only. The driver persists intent before executing the next effect.
+export type State = {
+  plan: Plan;
+  roles: Roles;
+  history: { taskId: string; snapshot: string; commit: string }[];
+  sequence: number;
+  snapshot: string;
+  task?: Task;
+  attempt: number;
+  feedback: string[];
+  previousReview?: string[];
+  evidence: string[];
+  phase: Effect['kind'];
+  reason?: string;
+};
+function block(s: State, reason: string): State {
+  return { ...s, phase: 'blocked', reason };
+}
+function schedule(s: State): State {
+  const completed = new Set(s.history.map(item => item.taskId));
+  const tasks = s.plan.tasks;
+  if (!tasks.length || new Set(tasks.map(task => task.id)).size !== tasks.length) {
+    return block(s, 'Empty or duplicate tasks');
+  }
+  if (completed.size === tasks.length) return { ...s, task: undefined, phase: 'final-check' };
+  const task = tasks.find(t => !completed.has(t.id) && t.dependsOn.every(id => completed.has(id)));
+  if (!task) return block(s, 'No dependency-ready task');
+  return { ...s, task, phase: 'implement', attempt: 1, feedback: [], previousReview: undefined, evidence: [] };
+}
+export function initial(plan: Plan, roles: Roles): State {
+  return schedule({ plan, roles, history: [], sequence: 1, snapshot: plan.baseline,
+    attempt: 0, feedback: [], evidence: [], phase: 'implement' });
+}
+
+const workerAttempts = 3;
+function revise(s: State, feedback: string[]): State {
+  const fallbackAvailable = s.attempt === workerAttempts && s.roles.fallbackEnabled && s.roles.fallback;
+  if (s.attempt >= workerAttempts && !fallbackAvailable) {
+    return block({ ...s, feedback }, 'Implementation attempts exhausted');
+  }
+  return { ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };
+}
+
+export function next(s: State): Effect {
+  const { phase: kind, plan, roles, snapshot, task } = s;
+  const id = `${plan.runId}:${s.sequence}`;
+  const key = (stage: AssignmentKey['stage']): AssignmentKey => ({
+    runId: plan.runId, taskId: task?.id ?? '$final', attemptId: id, stage, snapshot,
+  });
+  switch (kind) {
+    case 'blocked': return { kind, reason: s.reason ?? 'Blocked' };
+    case 'complete': return { kind };
+    case 'final-check': return { kind, id, snapshot, checks: plan.finalChecks };
+    case 'final-review':
+      if (!plan.finalReview) return { kind: 'blocked', reason: 'Missing final review instructions' };
+      return { kind, model: roles.reviewer, key: key('final'), instructions: plan.finalReview,
+        evidence: s.evidence, feedback: [] };
+  }
+  if (!task) return { kind: 'blocked', reason: 'Missing task' };
+  const taskId = task.id;
+  switch (kind) {
+    case 'implement': {
+      const fallback = s.attempt > workerAttempts;
+      const model = fallback ? roles.fallbackEnabled && roles.fallback : roles.worker;
+      if (!model) return { kind: 'blocked', reason: 'Fallback not authorized' };
+      return { kind, taskId, model, role: fallback ? 'fallback' : 'worker',
+        key: key('implement'), instructions: task.implement, feedback: s.feedback };
+    }
+    case 'check': return { kind, taskId, id, snapshot, checks: task.checks };
+    case 'review': return { kind, taskId, key: key('review'), model: roles.reviewer,
+      instructions: s.previousReview ? task.reReview : task.review,
+      feedback: s.previousReview ?? [], evidence: s.evidence };
+    case 'checkpoint': return { kind, taskId, id, snapshot };
+  }
+}
+
+export function apply(state: State, outcome: Outcome): State {
+  const effect = next(state);
+  if (effect.kind === 'complete' || effect.kind === 'blocked') return state;
+  const s = { ...state, sequence: state.sequence + 1 };
+  if (outcome.kind === 'error') return block(s, outcome.reason);
+  if (!outcome.snapshot || (effect.kind !== 'implement' && outcome.snapshot !== s.snapshot)) {
+    return block(s, 'Workspace changed; revalidate before continuing');
+  }
+  if (outcome.kind === 'result' && 'key' in effect) {
+    const result = outcome.result;
+    if (!matchesKey(result.key, effect.key)) return block(s, 'Stale assignment');
+    if (result.decision === 'blocked') return block(s, result.reason);
+    if (effect.kind === 'implement') {
+      if (result.decision !== 'done') return block(s, 'Invalid worker verdict');
+      return { ...s, phase: 'check', snapshot: outcome.snapshot, evidence: result.evidence };
+    }
+    if (result.decision === 'approved') {
+      return { ...s, phase: effect.kind === 'review' ? 'checkpoint' : 'complete' };
+    }
+    if (result.decision !== 'changes_requested') return block(s, 'Invalid review verdict');
+    if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
+    return revise({ ...s, previousReview: result.feedback }, result.feedback);
+  }
+  if (outcome.kind === 'checked' && (effect.kind === 'check' || effect.kind === 'final-check') && outcome.id === effect.id) {
+    if (effect.kind === 'final-check') {
+      if (!outcome.passed) return block(s, outcome.summary);
+      return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [outcome.summary] };
+    }
+    if (!outcome.passed) return revise(s, [outcome.summary]);
+    return { ...s, phase: 'review', evidence: [...s.evidence, outcome.summary] };
+  }
+  if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {
+    const entry = { taskId: effect.taskId, snapshot: outcome.snapshot, commit: outcome.commit };
+    return schedule({ ...s, history: [...s.history, entry] });
+  }
+  return block(s, 'Unexpected or stale outcome');
+}
