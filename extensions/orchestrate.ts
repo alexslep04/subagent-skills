@@ -10,7 +10,7 @@ import { prepare, type Approval } from '../src/prepare.ts';
 import { ensureGit, requireReady } from '../src/readiness.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
-import { clean, label, render, status, type SafeEvent } from '../src/view.ts';
+import { clean, label, render, status, validationSummary, type SafeEvent } from '../src/view.ts';
 
 const actions = ['setup','validate','start','status','pause','resume'];
 const widget = 'subagent-skills';
@@ -88,12 +88,19 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       try { return await infer(ctx,model,prompt,signal); }
       finally { clearInterval(timer); ui.setWidget(widget,undefined); }
     },
-    approve: candidate => ui.confirm('Approve task mapping?', [
-      `Source: ${path} · ${candidate.methodology}`, ...candidate.instructions.map(i => i.path),
-      ...candidate.tasks.map(t => `${t.id} ← ${t.dependsOn.join(', ') || 'ready'}: ${t.requirements}\n  ${t.scope.join(', ')} · ${t.acceptance.join('; ')} · checks: ${t.checks.join(', ')}`),
-      `Completion: ${candidate.completion.join('; ')} · checks: ${candidate.finalChecks.join(', ')} · branch review: ${candidate.finalReview ? 'yes' : 'no'}`,
-      settingsSummary(config),
-    ].map(clean).join('\n'), { signal }),
+    approve: async candidate => {
+      if (action === 'validate') {
+        const choice = await ui.select(validationSummary(candidate,path,source,config),
+          ['Approve plan','View full details','Cancel'], { signal });
+        if (choice !== 'View full details') return choice === 'Approve plan';
+      }
+      return ui.confirm('Approve task mapping?', [
+        `Source: ${path} · ${candidate.methodology}`, ...candidate.instructions.map(i => i.path),
+        ...candidate.tasks.map(t => `${t.id} ← ${t.dependsOn.join(', ') || 'ready'}: ${t.requirements}\n  ${t.scope.join(', ')} · ${t.acceptance.join('; ')} · checks: ${t.checks.join(', ')}`),
+        `Completion: ${candidate.completion.join('; ')} · checks: ${candidate.finalChecks.join(', ')} · branch review: ${candidate.finalReview ? 'yes' : 'no'}`,
+        settingsSummary(config),
+      ].map(clean).join('\n'), { signal });
+    },
     save: async approval => {
       const lease = await store.claim();
       try {

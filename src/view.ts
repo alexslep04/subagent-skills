@@ -1,4 +1,6 @@
-import { next, type State } from './loop.ts';
+import { basename } from 'node:path';
+import { next, type Plan, type State } from './loop.ts';
+import type { Settings } from './setup.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -7,6 +9,41 @@ export const clean = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\
 export function label(model: Binding) {
   return clean(`${model.provider}/${model.id}${model.thinking ? ` (${model.thinking})` : ''}`);
 }
+function brief(text: string, limit = 72) {
+  const line = clean(text).replace(/\s+/g,' ').trim();
+  return line.length > limit ? line.slice(0,limit-1) + '…' : line;
+}
+
+export function validationSummary(plan: Plan, path: string, source: string, settings: Settings) {
+  const { tasks, finalChecks } = plan;
+  const titles = new Map<string,string>();
+  for (const match of source.matchAll(/^#{1,6} +(?:Task +\d+: *)?([\w.-]+) +[—–-] +(.+)$/gmi)) {
+    titles.set(match[1]!,match[2]!);
+  }
+  const sameChecks = tasks.every(t=>JSON.stringify(t.checks) === JSON.stringify(finalChecks));
+  const list = (ids: string[]) => ids.join(', ') || 'none';
+  const lines = [`${brief(basename(path))} · ${brief(plan.methodology)} · ${tasks.length} task${tasks.length===1 ? '' : 's'}`, ''];
+  for (const [i,t] of tasks.slice(0,6).entries()) {
+    const title = titles.get(t.id) ?? t.requirements.replace(/^Implement:\s*/i,'');
+    const deps = t.dependsOn.length ? ` (after ${brief(list(t.dependsOn),30)})` : '';
+    lines.push(`${i+1}. ${brief(t.id,24)} — ${brief(title,50)}${deps}`,
+      `   ${brief(list(t.scope))}${sameChecks ? '' : ` · checks: ${brief(list(t.checks))}`}`);
+  }
+  if (tasks.length > 6) lines.push(`… ${tasks.length-6} more tasks in full details`);
+  lines.push('',`Review: each task${plan.finalReview ? ' + final branch review' : ''}`);
+  const ids = new Set([...tasks.flatMap(t=>t.checks), ...finalChecks]);
+  if (!ids.size) lines.push('Automated checks: none');
+  else {
+    if (!sameChecks) lines.push(`Final checks: ${brief(list(finalChecks))}`);
+    for (const id of ids) {
+      const check = settings.checks[id]!;
+      const command = [check.executable,...check.argv].map(arg=>/^[\w./:-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
+      lines.push(`${sameChecks ? 'After each task and at completion' : brief(id)}: ${clean(command)}`);
+    }
+  }
+  return lines.join('\n');
+}
+
 export function render(state: State, events: SafeEvent[]): string[] {
   const action = next(state);
   const progress = `${state.history.length}/${state.plan.tasks.length}`;

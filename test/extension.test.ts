@@ -96,21 +96,60 @@ test('Markdown preparation discovers unit, shows progress and reuses translation
   const p=f.session(undefined,{...draft,finalChecks:['unit']});
   await p.command('setup');
   let declined=false;
-  const confirm=p.ctx.ui.confirm;
-  p.ctx.ui.confirm=async (title,body,opts)=>{
-    await confirm(title,body,opts);
-    if (!declined && title.startsWith('Approve task')) { declined=true; return false; }
-    return true;
+  const select=p.ctx.ui.select;
+  p.ctx.ui.select=async (title,options,opts)=>{
+    if (!declined && options.includes('Approve plan')) {
+      assert.match(title,/node --test/);
+      declined=true;
+      return 'Cancel';
+    }
+    return select(title,options,opts);
   };
   await p.command('validate plan.md');
   assert.ok(p.widgets.flat().some(w=>w.includes('Translating')),p.notes.join(' '));
-  assert.ok(p.confirmations.some(c=>c.includes('node --test')));
+  assert.ok(declined);
+  assert.match(p.notes.at(-1)!,/cancelled/i);
   await p.command('validate plan.md');
   assert.match(p.notes.at(-1)!,/Validated/);
   assert.equal(f.calls(),1);
   await writeFile(path,'Changed plan. Run `node --test`.');
   await p.command('validate plan.md');
   assert.equal(f.calls(),2);
+});
+
+test('validate offers a compact mapping and optional details without changing start approval',async t=>{
+  const f=await fixture(t);
+  const source=join(f.dir,'plan.md');
+  await writeFile(source,'## Task 1: count — Count words\n## Task 2: cli — Read standard input\nRun `node --test`.');
+  const task={...draft.tasks[0]!,requirements:'Long details '.repeat(80),acceptance:['full acceptance criteria'],checks:['unit']};
+  const p=f.session(undefined,{...draft,tasks:[{...task,id:'count'},{...task,id:'cli',scope:['cli.js'],dependsOn:['count']}],finalChecks:['unit']});
+  await p.command('setup');
+  const select=p.ctx.ui.select;
+  let summary='';
+  p.ctx.ui.select=async (title,options,opts)=>{
+    if (!options.includes('View full details')) return select(title,options,opts);
+    summary=title; return 'View full details';
+  };
+  await p.command(`validate ${source}`);
+  assert.match(summary,/plan.md.*2 tasks/);
+  assert.match(summary,/Count words/);
+  assert.match(summary,/Read standard input.*count/);
+  assert.match(summary,/cli.js/);
+  assert.equal(summary.split('node --test').length,2);
+  assert.doesNotMatch(summary,/Long details|full acceptance|fallback|architect/);
+  assert.ok(summary.length<500);
+  assert.ok(p.confirmations.some(c=>c.includes('Long details') && c.includes('full acceptance criteria')));
+  assert.match(p.notes.at(-1)!,/Validated/);
+  assert.equal(f.calls(),1);
+  const direct = f.session();
+  direct.ctx.ui.confirm=async (title,body)=>{
+    direct.confirmations.push(title+' '+body);
+    return title !== 'Start autonomous development?';
+  };
+  await direct.command(`start ${f.source}`);
+  assert.ok(direct.confirmations.some(c=>c.startsWith('Approve task mapping?')));
+  assert.ok(direct.confirmations.some(c=>c.startsWith('Start autonomous development?')));
+  assert.equal(await f.store.read(),null);
 });
 
 for (const stop of ['pause','reload','new','quit']) test(`responsive while working; ${stop} stops and records pause`, { timeout: 20000 }, async t => {
