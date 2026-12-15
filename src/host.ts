@@ -3,7 +3,7 @@ import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { discover, resolve, setup, validCheck, type Candidate, type Personal, type Project, type Settings } from './setup.ts';
+import { discover, resolve, setup, type Candidate, type Personal, type Project, type Settings } from './setup.ts';
 import type { Binding } from './pi.ts';
 import type { Methodology } from './prepare.ts';
 import { clean, label } from './view.ts';
@@ -64,7 +64,10 @@ export function settingsSummary({ roles, checks }: Settings) {
   const lines = (['worker','reviewer','architect','fallback'] as const).map(role =>
     `${role}: ${roles[role] ? label(roles[role]) : 'none'}`);
   lines.push(`Automatic fallback: ${roles.fallbackEnabled ? 'enabled' : 'disabled'}`);
-  lines.push(`Approved checks (argv): ${JSON.stringify(checks)}`);
+  for (const [id,check] of Object.entries(checks)) {
+    const command = [check.executable,...check.argv].map(arg=>/^[\w./:-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
+    lines.push(`Check ${id}: ${clean(command)}`);
+  }
   return lines.join('\n');
 }
 
@@ -105,13 +108,7 @@ export async function configure(ctx: Context, data: string, dir: string, signal:
       return roles.worker && roles.reviewer ? { ...roles, worker: roles.worker, reviewer: roles.reviewer } : null;
     },
     async configure(previous, roles) {
-      const raw = await ui.editor('Verification checks by ID: {"unit":{"executable":"node","argv":["--test"]}} · no secrets',
-        JSON.stringify(previous?.checks ?? {}, null, 2));
-      if (raw === undefined) return null;
-      let checks;
-      try { checks = JSON.parse(raw); } catch { throw Error('Checks must be a JSON object'); }
-      if (!checks || typeof checks !== 'object' || Array.isArray(checks) ||
-          Object.entries(checks).some(([id,value]) => !validCheck(id,value))) throw Error('Invalid check ID, executable or argv');
+      const checks = previous?.checks ?? {};
       const fallbackEnabled = !!roles.fallback && await ui.confirm('Automatic fallback?', 'Allow one fallback implementation per task after two revisions?');
       return { checks, fallbackEnabled };
     },
@@ -126,7 +123,7 @@ export async function configure(ctx: Context, data: string, dir: string, signal:
       return { action: choice === 'Accept' ? 'accept' : choice === 'Manual' ? 'manual' : 'cancel' };
     },
   });
-  ui.notify(saved ? 'Personal model assignments and project checks saved.' : 'Setup cancelled.');
+  ui.notify(saved ? 'Model assignments saved. Verification checks will be detected from your plan and project.' : 'Setup cancelled.');
 }
 
 // Only explicit stage files are loaded. Never inject the coordinating SKILL.md into a child.

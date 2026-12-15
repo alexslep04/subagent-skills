@@ -39,6 +39,7 @@ const server = createServer(async (req,res) => {
     if (key.stage === 'review') {
       reviewer = true;
       assert.ok(prompt.includes('+scripted'));
+      assert.ok(prompt.includes('unit passed'));
       assert.ok(body.tools.every(t=>['read','grep','ls','find'].includes(t.function.name)));
     }
     const result = key.stage === 'implement' ? {key,decision:'done',evidence:['file written']} : {key,decision:'approved'};
@@ -58,7 +59,7 @@ try {
   const config = { providers: { fixture: { baseUrl:`http://127.0.0.1:${server.address().port}/v1`, api:'openai-completions',apiKey:'dummy',models:[{id:'demo',name:'Demo',reasoning:false,contextWindow:32000,maxTokens:2048}] } } };
   await writeFile(join(agentDir,'models.json'), JSON.stringify(config));
   const source = join(f.root,'plan.json');
-  await writeFile(source, JSON.stringify({tasks:[{id:'one',requirements:'write demo.txt',scope:['demo.txt'],acceptance:['scripted'],dependsOn:[],checks:[]}],completion:['done'],finalChecks:[]}));
+  await writeFile(source, JSON.stringify({tasks:[{id:'one',requirements:'write demo.txt and verify with `node --test`',scope:['demo.txt'],acceptance:['scripted'],dependsOn:[],checks:['unit']}],completion:['done'],finalChecks:['unit']}));
   for (const path of [root,...process.argv.slice(2).map(p=>resolve(p))]) {
     await promisify(execFile)(process.execPath,[cli,'install',path],{...options,timeout:25000});
   }
@@ -78,8 +79,8 @@ try {
       if (e.method==='setWidget') { if(e.widgetLines) widgets.push(...e.widgetLines); continue; }
       const response = {type:'extension_ui_response',id:e.id};
       if (e.method==='confirm') response.confirmed = true;
-      else if (e.method==='editor') response.value='{}';
-      else if (e.method==='select') response.value=['Review selected files','1. [ ] plan.json','Accept','Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
+      else if (e.method==='editor') { failure=Error('Unexpected JSON editor'); response.cancelled=true; }
+      else if (e.method==='select') response.value=['Accept','Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
       else if (e.method==='input') response.value=source;
       else continue;
       send(response);
@@ -103,7 +104,7 @@ try {
   assert.equal(commands.filter(c=>c.name==='orchestrate').length,1);
   if (process.argv[2]) assert.ok(commands.some(c=>c.name==='skill:subagent-driven-development'));
   await command('config','setup');
-  assert.equal(await git(f.root,'ls-tree','--name-only','HEAD'),'plan.json');
+  assert.equal(await git(f.root,'ls-tree','--name-only','HEAD'),'');
   await command('plan',`validate ${source}`);
   assert.ok(notes.some(n=>n.includes(`tasks · ${method}`)));
   assert.equal(requests,0);
@@ -120,7 +121,7 @@ try {
   assert.deepEqual(stages,method==='plan-only'?['implement','review']:['implement','review','final']);
   const branch = await git(f.root,'branch','--format=%(refname:short)','--list','orchestrate/*');
   assert.equal(await git(f.root,'show',`${branch}:demo.txt`),'scripted');
-  assert.equal(await git(f.root,'status','--porcelain'),'');
+  assert.equal(await git(f.root,'status','--porcelain'),'?? plan.json');
   console.log(`PASS: ${requests} scripted HTTP requests, original unchanged, ${branch}`);
 } finally {
   if(child && child.exitCode===null) {

@@ -21,7 +21,7 @@ async function fixture(t: TestContext, unborn = false) {
   await writeFile(source, JSON.stringify(draft));
   const store = await openStore(data, f.root);
   let calls = 0;
-  function session(agent?: RunContext['agent']) {
+  function session(agent?: RunContext['agent'], translation?: unknown) {
     type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
     const commands = new Map<string, Handler>();
     const events = new Map<string, (e: unknown, ctx: ExtensionCommandContext) => unknown>();
@@ -35,7 +35,11 @@ async function fixture(t: TestContext, unborn = false) {
       cwd: f.root, hasUI: true, isIdle: () => true, isProjectTrusted: () => true,
       model, thinkingLevel: 'off', scopedModels: [], getSystemPromptOptions: () => ({ skills: [] }),
       modelRegistry: { getAvailable: () => [model], find: () => model,
-        streamSimple: () => { calls++; throw Error('unexpected inference'); } },
+        streamSimple: () => {
+          calls++; if (!translation) throw Error('unexpected inference');
+          return {result:async()=>({model:model.id,provider:model.provider,stopReason:'stop',
+            content:[{type:'text',text:JSON.stringify(translation)}]})};
+        } },
       ui: {
         select: async (title: string, options: string[]) => {
           if (options.includes('Accept')) return 'Accept';
@@ -44,7 +48,7 @@ async function fixture(t: TestContext, unborn = false) {
           if (options.includes('plan-only')) return 'plan-only';
           return options[0];
         },
-        editor: async () => '{}', input: async () => source,
+        editor: async () => { throw Error('Unexpected JSON editor'); }, input: async () => source,
         confirm: async (title: string, body: string) => { confirmations.push(title + ' ' + body); return true; },
         notify: (msg: string) => notes.push(msg),
         setWidget: (_: string, lines?: string[]) => { if (lines) widgets.push(lines); },
@@ -83,6 +87,30 @@ test('validate and start explain missing baseline; setup can create it without i
   await p.command(`validate ${f.source}`);
   assert.match(p.notes.at(-1)!,/Validated/);
   assert.equal(f.calls(),0);
+});
+
+test('Markdown preparation discovers unit, shows progress and reuses translation after declined mapping', async t=>{
+  const f=await fixture(t,true);
+  const path=join(f.root,'plan.md');
+  await writeFile(path,'Run the approved `unit` check (`node --test`).');
+  const p=f.session(undefined,{...draft,finalChecks:['unit']});
+  await p.command('setup');
+  let declined=false;
+  const confirm=p.ctx.ui.confirm;
+  p.ctx.ui.confirm=async (title,body,opts)=>{
+    await confirm(title,body,opts);
+    if (!declined && title.startsWith('Approve task')) { declined=true; return false; }
+    return true;
+  };
+  await p.command('validate plan.md');
+  assert.ok(p.widgets.flat().some(w=>w.includes('Translating')),p.notes.join(' '));
+  assert.ok(p.confirmations.some(c=>c.includes('node --test')));
+  await p.command('validate plan.md');
+  assert.match(p.notes.at(-1)!,/Validated/);
+  assert.equal(f.calls(),1);
+  await writeFile(path,'Changed plan. Run `node --test`.');
+  await p.command('validate plan.md');
+  assert.equal(f.calls(),2);
 });
 
 for (const stop of ['pause','reload','new','quit']) test(`responsive while working; ${stop} stops and records pause`, { timeout: 20000 }, async t => {

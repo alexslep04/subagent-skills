@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
@@ -27,12 +27,26 @@ export async function startingPoint(root: string) {
   const head = await rev(root, 'HEAD^{commit}').catch(() => { throw Error('A committed baseline is required'); });
   return { head, tree: await rev(root, `${head}^{tree}`) };
 }
-export async function openWorkspace(root: string, runId: string, expectedHead?: string): Promise<Workspace> {
+// Only a single empty root commit can run without carrying project files into the worker.
+// Before the file picker opens, allow potential plans; recheck the exact choice before use.
+export async function cleanSource(root: string, planPath?: string) {
+  const status = await git(root,['status','--porcelain=v1','-z','--untracked-files=all']);
+  if (!status) return true;
+  if ((await git(root,['log','-1','--format=%P'])).trim() || await git(root,['ls-tree','HEAD'])) return false;
+  const plan = planPath && relative(root,planPath).split(sep).join('/');
+  return status.split('\0').filter(Boolean).every(entry => {
+    if (!entry.startsWith('?? ')) return false;
+    const path = entry.slice(3);
+    return path === '.pi/settings.json' || path === '.pi/git/.gitignore' ||
+      (/\.(md|json)$/i.test(path) && (plan === undefined ? /plan/i.test(path) : path === plan));
+  });
+}
+export async function openWorkspace(root: string, runId: string, expectedHead?: string, planPath?: string): Promise<Workspace> {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/.test(runId)) throw Error('Invalid run ID');
   root = await realpath((await git(root, ['rev-parse','--show-toplevel'])).trim());
   const { head: baseline } = await startingPoint(root);
   if (expectedHead && baseline !== expectedHead) throw Error('Branch changed after approval');
-  if (await git(root, ['status','--porcelain','--untracked-files=all'])) throw Error('A clean source is required');
+  if (!await cleanSource(root,planPath)) throw Error('A clean source is required');
   const branch = `orchestrate/${runId}`;
   const path = join(dirname(root), `${basename(root)}-orchestrate-${runId}`);
   await git(root, ['worktree','add','-b',branch,path,baseline]);

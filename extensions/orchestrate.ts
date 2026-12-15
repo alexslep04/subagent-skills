@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { openWorkspace, startingPoint } from '../src/git.ts';
+import { discoverChecks } from '../src/checks.ts';
+import { git, openWorkspace, startingPoint } from '../src/git.ts';
 import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
 import { initial, type State } from '../src/loop.ts';
 import { prepare, type Approval } from '../src/prepare.ts';
@@ -14,7 +15,7 @@ import { clean, label, render, status, type SafeEvent } from '../src/view.ts';
 const actions = ['setup','validate','start','status','pause','resume'];
 const widget = 'subagent-skills';
 const pauseMessage = 'Run /orchestrate pause before changing the workspace.';
-type Saved = Approval & { path: string };
+type Saved = Approval & { path: string; inferred?: RunContext['checks'] };
 type Options = { data: string; agent?: RunContext['agent'] };
 const sha = (text: string) => createHash('sha256').update(text).digest('hex');
 
@@ -48,6 +49,9 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   if (action === 'resume') {
     if (!prior || !cached || cached.plan.runId !== prior.state.plan.runId) throw Error('No matching run checkpoint to resume');
     if (JSON.stringify(config.roles) !== JSON.stringify(prior.state.roles)) throw Error('Model assignments changed; restore the approved roles');
+    for (const [id,check] of Object.entries(cached.inferred ?? {})) {
+      if (!Object.hasOwn(config.checks,id)) config.checks[id] = check;
+    }
     const plan = prior.state.plan;
     const method = methods.find(m => m.name === plan.methodology);
     if (!method && plan.methodology !== 'plan-only') throw Error('Selected methodology unavailable');
@@ -61,16 +65,29 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     return run;
   }
   const path = await chooseFile(ctx, arg, cached?.path);
+  await requireReady(ctx.cwd,path);
   const source = await readFile(path,'utf8');
   const { head, tree } = await startingPoint(ctx.cwd);
+  const root = (await git(ctx.cwd,['rev-parse','--show-toplevel'])).trimEnd();
+  const configured = config.checks;
+  config.checks = run.checks = await discoverChecks(root,source,configured);
+  const inferred = Object.fromEntries(Object.entries(config.checks).filter(([id])=>!Object.hasOwn(configured,id)));
   const reuse = cached?.path === path && cached.plan.runId !== prior?.state.plan.runId ? cached : undefined;
   const plan = await prepare({ source, format: /\.json$/i.test(path) ? 'structured' : 'markdown',
     runId: reuse?.plan.runId ?? randomUUID(), baseline: tree, cached: reuse,
     settings: config, resources: methods, active: models(ctx).active,
     choose: async ({ suggested, available }) => (await ui.select('Confirm methodology',
       [suggested,...available.filter(m => m !== suggested)], { signal })) ?? null,
-    consent: (model,method) => ui.confirm('Prepare execution?', `Send ${path} and approved check IDs to ${label(model)}? Method: ${method}`, { signal }),
-    translate: (model,prompt) => infer(ctx,model,prompt,signal),
+    translations: file(join(store.dir,'translation.json')),
+    consent: (model,method) => ui.confirm('Prepare execution?', `Send ${path} and available check IDs to ${label(model)}? Method: ${method}`, { signal }),
+    translate: async (model,prompt) => {
+      const started = Date.now();
+      const show = () => ui.setWidget(widget,[`Translating plan · ${label(model)} · ${Math.floor((Date.now()-started)/1000)}s`]);
+      show();
+      const timer = setInterval(show,1000);
+      try { return await infer(ctx,model,prompt,signal); }
+      finally { clearInterval(timer); ui.setWidget(widget,undefined); }
+    },
     approve: candidate => ui.confirm('Approve task mapping?', [
       `Source: ${path} · ${candidate.methodology}`, ...candidate.instructions.map(i => i.path),
       ...candidate.tasks.map(t => `${t.id} ← ${t.dependsOn.join(', ') || 'ready'}: ${t.requirements}\n  ${t.scope.join(', ')} · ${t.acceptance.join('; ')} · checks: ${t.checks.join(', ')}`),
@@ -82,7 +99,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       try {
         const current = await store.read();
         if (current && current.phase !== 'complete') throw Error('Another execution started');
-        await saved.save({ ...approval, path });
+        await saved.save({ ...approval, path, inferred });
       } finally { await store.release(lease); }
     },
   });
@@ -105,7 +122,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
         sha(await readFile(path,'utf8')) !== plan.sourceFingerprint) {
       throw Error('Approval or plan changed; validate again');
     }
-    return openWorkspace(ctx.cwd,plan.runId,head);
+    return openWorkspace(ctx.cwd,plan.runId,head,path);
   } };
   return run;
 }
@@ -182,7 +199,7 @@ export function register(pi: ExtensionAPI, options: Options) {
         if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active. Pause it first.', 'warning');
         pending = controller;
         if (action === 'setup' && !await ensureGit(ctx.cwd,ctx.ui,controller.signal)) return;
-        if (action === 'validate' || action === 'start') await requireReady(ctx.cwd);
+        if (action === 'validate' || action === 'start') await requireReady(ctx.cwd,arg ? resolve(ctx.cwd,arg) : undefined);
         const store = await openStore(options.data,ctx.cwd);
         if (action === 'setup') return await configure(ctx,options.data,store.dir,controller.signal);
         const run = await execution(ctx,options,store,action,arg,controller.signal);

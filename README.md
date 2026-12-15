@@ -26,22 +26,18 @@ For a project-only install, use `pi install -l` instead. A pinned install stays 
 
 Start Pi in a trusted project folder. Use a disposable project for the first run. A clean Git baseline is required before validation and execution.
 
-On a new project, `/orchestrate setup` asks before initializing Git and separately before making a local initial commit. Toggle each file you want, choose **Review selected files**, then check the list for secrets before confirming. Nothing is preselected. An empty folder can start with an empty commit. Git hooks can run; setup never changes your Git identity or pushes. If you decline the commit you can still configure models in an initialized repository.
+On a new project, `/orchestrate setup` asks once to initialize Git if needed and create an **empty** local commit. No file selection or staging is required. Git hooks can run; setup never changes your Git identity or pushes. The worker starts in an empty checkout. Only on this empty baseline can the chosen untracked Markdown/JSON plan, `.pi/settings.json` and `.pi/git/.gitignore` stay in the original folder without blocking execution.
 
-Already staged files and changes in established projects are yours to handle manually. Run `git status` and review what to commit or ignore, including any files left out of the selection. Put private plans outside the checkout. If Git is not ready, `validate` and `start` give guidance without making a commit or requesting translation.
+Already staged files and changes in established projects are yours to handle manually. Run `git status` and review what to commit or ignore, including existing source files needed by the worker. Put private plans outside the checkout. If Git is not ready, `validate` and `start` give guidance without making a commit or requesting translation.
 
-1. `/orchestrate setup` — choose personal model assignments and project check commands. Manual selection uses no inference. Recommendations and conversational changes require consent to send model metadata and preferences. The architect and fallback are optional. Automatic fallback is off by default.
-2. `/orchestrate validate path/to/plan.json` — choose one methodology and approve the mapping. JSON needs no translation call. Markdown requires permission to send the plan and approved check IDs to the architect or current model. Validation does not start work.
+1. `/orchestrate setup` — choose personal model assignments. Manual selection uses no inference. Recommendations and conversational changes require consent to send model metadata and preferences. The architect and fallback are optional. Automatic fallback is off by default.
+2. `/orchestrate validate path/to/plan.json` — choose one methodology and approve the mapping. JSON needs no translation call. Markdown requires permission to send the plan and available check IDs to the architect or current model. The widget shows elapsed translation time. A valid translation can be reused after declining task approval; it never replaces approval. Validation does not start work.
 3. `/orchestrate start path/to/plan.json` — reuse matching approval or prepare again. Check the branch, scope, roles, tools and verification commands before confirming. Omit the path to choose a plan. The worker runs in a new sibling worktree, not the source checkout.
 4. `/orchestrate status` — inspect the saved stage, progress and worktree path without calling a model. A quiet widget does not mean the worker has failed.
 5. `/orchestrate pause` — request cancellation in the owning session. **Wait for `paused` before editing.** Inspect the linked worktree, not the original checkout.
 6. `/orchestrate resume` — inspect the recovery proposal, changes and affected tasks before confirming. Recovery starts a fresh stage, not the old model conversation.
 
-Example setup check map (use real executables and argument arrays, not shell strings or Windows `.cmd` shims):
-
-```json
-{"unit":{"executable":"node","argv":["--test"]}}
-```
+Verification is detected during preparation. For example, write “Run `node --test` after each task and at completion” in Markdown. The extension proposes a `unit` check for one recognized test runner (`node --test`, `npm test`, `pytest`, `cargo test` or `go test ./...`). Use inline backticks for the exact command. It also checks project metadata such as a package test script, pytest configuration, Cargo.toml or go.mod. Existing configured checks take precedence. Ambiguous or unknown runners are not automatically authorized. Review the commands shown before launch: scripts and tests run with your permissions.
 
 Example structured plan for a repository with a Node test suite:
 
@@ -49,7 +45,7 @@ Example structured plan for a repository with a Node test suite:
 {
   "tasks": [{
     "id": "trim",
-    "requirements": "Trim leading and trailing spaces when normalizing a display name.",
+    "requirements": "Trim leading and trailing spaces when normalizing a display name. Verify with `node --test`.",
     "acceptance": ["Internal spaces are preserved", "Whitespace-only input becomes an empty string"],
     "scope": ["src/name.js", "test/name.test.js"],
     "dependsOn": [],
