@@ -60,7 +60,8 @@ async function* events(stdout: AsyncIterable<Uint8Array>) {
   if (pending + decoder.decode()) throw Error('Truncated Pi event');
 }
 
-export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: AssignmentKey): Promise<Result> {
+export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: AssignmentKey,
+    model?: { provider: string; id: string }): Promise<Result> {
   let message: unknown;
   let ended = false;
   let settled = false;
@@ -85,6 +86,9 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   }
   if (!settled || !object(message) || message.role !== 'assistant' || message.stopReason !== 'stop' ||
       !Array.isArray(message.content)) throw Error('No successful final assistant message');
+  if (model && (message.model !== model.id || message.provider !== model.provider)) {
+    throw Error('Unexpected Pi model');
+  }
   const parts: string[] = [];
   for (const part of message.content) {
     if (object(part) && part.type === 'thinking') continue;
