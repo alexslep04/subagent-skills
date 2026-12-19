@@ -73,6 +73,7 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
     const result = await drive(c, fresh());
     assert.equal(result.phase, 'blocked');
     assert.ok((await db.read())!.reservations.length <= 1);
+    if (!missing) assert.match(result.reason!,/does-not-exist-999/);
   }
 });
 

@@ -92,6 +92,22 @@ test('validate and start explain missing baseline; setup can create it without i
   assert.equal(f.calls(),0);
 });
 
+test('missing final tooling warns on validation and blocks start without creating a run', async t=>{
+  const f=await fixture(t);
+  const p=f.session();
+  await p.command('setup');
+  const path=join(f.store.dir,'settings.json');
+  assert.ok(p.notes.at(-1)?.includes(path));
+  await writeFile(path,JSON.stringify({checks:{later:{executable:'missing-tool-999',argv:['test']}}}));
+  await writeFile(f.source,JSON.stringify({...draft,finalChecks:['later']}));
+  await p.command('validate '+f.source);
+  assert.match(p.notes.at(-1)!,/Validated.*Execution blocked.*later.*missing-tool-999/s);
+  await p.command('start '+f.source);
+  assert.match(p.notes.at(-1)!,/Execution blocked.*missing-tool-999/s);
+  assert.equal(await f.store.read(),null);
+  assert.ok(!p.confirmations.some(c=>c.includes('Start autonomous')));
+});
+
 test('Markdown preparation discovers unit, shows progress and reuses translation after declined mapping', async t=>{
   const f=await fixture(t,true);
   const path=join(f.root,'plan.md');

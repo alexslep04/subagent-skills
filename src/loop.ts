@@ -45,6 +45,7 @@ export type Effect =
   | { kind: 'complete' };
 export type Outcome =
   | { kind: 'result'; result: Result; snapshot: string }
+  | (Local & { kind: 'skipped' })
   | (Local & { kind: 'checked'; passed: boolean; summary: string })
   | (Local & { kind: 'saved'; commit: string })
   | { kind: 'error'; reason: string };
@@ -148,13 +149,16 @@ export function apply(state: State, outcome: Outcome): State {
     if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
     return revise({ ...s, previousReview: result.feedback }, result.feedback);
   }
-  if (outcome.kind === 'checked' && (effect.kind === 'check' || effect.kind === 'final-check') && outcome.id === effect.id) {
+  if ((outcome.kind === 'checked' || outcome.kind === 'skipped') &&
+      (effect.kind === 'check' || effect.kind === 'final-check') && outcome.id === effect.id) {
+    if ((outcome.kind === 'skipped') !== !effect.checks.length) return block(s,'Check outcome does not match required checks');
+    const summary = outcome.kind === 'skipped' ? 'No checks configured; verification not executed' : outcome.summary;
     if (effect.kind === 'final-check') {
-      if (!outcome.passed) return block(s, outcome.summary);
-      return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [outcome.summary] };
+      if (outcome.kind === 'checked' && !outcome.passed) return block(s, summary);
+      return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [summary] };
     }
-    if (!outcome.passed) return revise(s, [outcome.summary]);
-    return { ...s, phase: 'review', evidence: [...s.evidence, outcome.summary] };
+    if (outcome.kind === 'checked' && !outcome.passed) return revise(s, [summary]);
+    return { ...s, phase: 'review', evidence: [...s.evidence, summary] };
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {
     const entry = { taskId: effect.taskId, snapshot: outcome.snapshot, commit: outcome.commit };

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { discoverChecks } from '../src/checks.ts';
+import { discoverChecks, readyCheck } from '../src/checks.ts';
 import { git, openWorkspace, startingPoint } from '../src/git.ts';
 import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
 import { initial, type State } from '../src/loop.ts';
@@ -118,10 +118,18 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       } finally { await store.release(lease); }
     },
   });
+  const required = new Set([...plan.tasks.flatMap(task=>task.checks), ...plan.finalChecks]);
+  const blockers: string[] = [];
+  for (const id of required) {
+    const {blocker} = readyCheck(config.checks[id]!);
+    if (blocker) blockers.push(id+': '+blocker);
+  }
+  const warning = blockers.length ? '\nExecution blocked:\n'+blockers.join('\n') : '';
   if (action === 'validate') {
-    ui.notify(`Validated ${plan.tasks.length} tasks · ${plan.methodology}. No work started.`);
+    ui.notify(`Validated ${plan.tasks.length} tasks · ${plan.methodology}. No work started.${warning}`,warning ? 'warning' : 'info');
     return;
   }
+  if (warning) throw Error(warning.trim());
   const branch = `orchestrate/${plan.runId}`;
   if (!await ui.confirm('Start autonomous development?', [
     `${path} · ${plan.methodology} · ${plan.tasks.length} tasks`, `New branch: ${branch} at ${head}`,

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repo } from './fixtures/repo.ts';
 import { discoverChecks } from '../src/checks.ts';
@@ -25,11 +25,21 @@ test('greenfield Swift and multiline Xcode checks are independent proposals',asy
 test('Swift discovery rejects shell text, escapes and ambiguous package paths',async t=>{
   const f=await repo(); t.after(f.cleanup);
   for(const source of [swift+' && echo bad',swift+'\nswift test',swift+'/../Outside',ios+'; echo bad',
-    ios.replace('Golf.xcodeproj','../Golf.xcodeproj'),ios.replace('$SIMULATOR_UDID','$(id)'),
+    ios.replace('Golf.xcodeproj','../Golf.xcodeproj'),ios.replace('$SIMULATOR_UDID','$(id)'),ios.replace('$SIMULATOR_UDID','deadbeef'),
     ...['/tmp','C:/tmp','--help','a//b','$(id)'].map(p=>'swift test --package-path '+p)]) {
     assert.deepEqual(await discoverChecks(f.root,source,{}),{},source);
   }
   assert.deepEqual((await discoverChecks(f.root,'swift test',{})).unit?.argv,['test']);
+});
+
+test('package paths cannot follow directory links outside the worktree',async t=>{
+  const f=await repo(); t.after(f.cleanup);
+  const { checkPath }=await import('../src/checks.ts');
+  const check=(await discoverChecks(f.root,swift,{})).unit!;
+  await mkdir(join(f.dir,'outside'));
+  await symlink(join(f.dir,'outside'),join(f.root,'Packages'),'junction');
+  assert.deepEqual(await discoverChecks(f.root,swift,{}),{});
+  assert.equal(await checkPath(f.root,check),false);
 });
 
 test('Swift metadata handles nested and root manifests without guessing',async t=>{
@@ -40,6 +50,18 @@ test('Swift metadata handles nested and root manifests without guessing',async t
   await writeFile(join(f.root,'Package.swift'),'');
   assert.deepEqual(await discoverChecks(f.root,'',{}),{});
   assert.deepEqual((await discoverChecks(f.root,'swift test',{})).unit?.argv,['test']);
+});
+
+test('Xcode readiness resolves only a validated simulator ID in one destination argument',async()=>{
+  const { readyCheck }=await import('../src/checks.ts');
+  const check=(await discoverChecks('.',ios,{unit:{executable:'node',argv:[]}})).ios!;
+  const id='00000000-1111-2222-3333-444444444444';
+  const probe = (platform:string,value?:string)=>readyCheck(check,{platform,simulator:value,installed:()=>true});
+  assert.match(probe('win32',id).blocker!,/macOS/);
+  assert.match(probe('darwin').blocker!,/SIMULATOR_UDID/);
+  assert.match(probe('darwin','x,OS=1').blocker!,/SIMULATOR_UDID/);
+  assert.equal(probe('darwin',id).argv.at(-1),'platform=iOS Simulator,id='+id);
+  assert.equal(check.argv.at(-1),'platform=iOS Simulator,id=$SIMULATOR_UDID');
 });
 
 test('sample plan discovers unit without parsing shell text or overriding manual checks',async t=>{

@@ -1,5 +1,6 @@
-import { readFile, readdir } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { lstat, readFile, readdir } from 'node:fs/promises';
+import { accessSync, constants, statSync } from 'node:fs';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import type { Project } from './setup.ts';
 
 type Checks = Project['checks'];
@@ -15,13 +16,69 @@ const runners = new Map<string, Checks[string]>([
 ]);
 
 type Check = Checks[string];
+
+// Probe files, never execute a project command during validation.
+function installed(executable: string) {
+  const paths = isAbsolute(executable) ? [executable] :
+    (process.env.PATH ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir,executable));
+  return paths.some(path => {
+    try {
+      const file = process.platform === 'win32' && !/\.(exe|com)$/i.test(path) ? path+'.exe' : path;
+      accessSync(file,constants.X_OK);
+      return statSync(file).isFile();
+    } catch { return false; }
+  });
+}
+
+const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+type Host = { platform: string; simulator?: string; installed: typeof installed };
+export function readyCheck({executable,argv}: Check, host: Host = {
+  platform:process.platform, simulator:process.env.SIMULATOR_UDID, installed,
+}): { argv: string[]; blocker?: string } {
+  const xcode = executable === 'xcodebuild' || executable.endsWith('/xcodebuild');
+  if (xcode && host.platform !== 'darwin') return {argv, blocker:'xcodebuild requires macOS with Xcode and an iOS simulator'};
+  if ((isAbsolute(executable) || !/[\\/]/.test(executable)) && !host.installed(executable)) {
+    return {argv, blocker:`Install ${executable} or correct its path in project settings`};
+  }
+  if (xcode && argv.includes('platform=iOS Simulator,id=$SIMULATOR_UDID')) {
+    const id = host.simulator;
+    if (!id || !uuid.test(id)) {
+      return {argv, blocker:'Set SIMULATOR_UDID to an available iOS simulator UUID before launching Pi'};
+    }
+    return {argv:argv.map(arg => arg === 'platform=iOS Simulator,id=$SIMULATOR_UDID' ? 'platform=iOS Simulator,id='+id : arg)};
+  }
+  return {argv};
+}
+
 const relative = (path: string) => path.split('/').every(part => /^[\w][\w.-]*$/.test(part) && !part.endsWith('.'));
 const swift = (path = ''): Check => ({ executable:'swift', argv:path ? ['test','--package-path',path] : ['test'] });
+
+// Missing components are expected in greenfield plans. Recheck in the worker tree before spawn.
+export async function checkPath(root: string, {executable,argv}: Check): Promise<boolean> {
+  const flags = executable === 'swift' ? ['--package-path'] : executable === 'xcodebuild' ? ['-project','-workspace'] : [];
+  for (const [index,arg] of argv.entries()) {
+    if (!flags.includes(arg)) continue;
+    const path = argv[index+1];
+    if (!path || !relative(path)) return false;
+    let current = root;
+    for (const part of path.split('/')) {
+      current = join(current,part);
+      try {
+        if (!(await lstat(current)).isDirectory()) return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') break;
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 function xcode(text: string): Check | undefined {
   const match = /^xcodebuild test -(project|workspace) (\S+) -scheme ([\w][\w.-]*) -destination "platform=iOS Simulator,(id=(?:\$SIMULATOR_UDID|[\da-fA-F-]+)|name=[\w][\w .-]*(?:,OS=[\d.]+)?)"$/.exec(text);
   if (!match) return;
   const [,kind,path,scheme,destination] = match;
+  if (destination!.startsWith('id=') && destination !== 'id=$SIMULATOR_UDID' && !uuid.test(destination!.slice(3))) return;
   if (!relative(path!) || !path!.endsWith(kind === 'project' ? '.xcodeproj' : '.xcworkspace')) return;
   return { executable:'xcodebuild', argv:['test','-'+kind,path!,'-scheme',scheme!,'-destination','platform=iOS Simulator,'+destination] };
 }
@@ -76,7 +133,9 @@ export async function discoverChecks(root: string, source: string, configured: C
   }
   const checks = { ...configured };
   for (const [id,options] of candidates) {
-    if (!Object.hasOwn(checks,id) && options.size === 1) checks[id] = [...options.values()][0]!;
+    if (Object.hasOwn(checks,id) || options.size !== 1) continue;
+    const check = [...options.values()][0]!;
+    if (await checkPath(root,check)) checks[id] = check;
   }
   return checks;
 }

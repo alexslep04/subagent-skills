@@ -35,6 +35,17 @@ function advance(s: State, step: Step) {
 }
 const run = (s: State, ...steps: Step[]) => steps.reduce(advance, s);
 
+test('skipping checks is only valid for empty stages and still requires review',()=>{
+  for (const checks of [[],['unit']]) {
+    const state=advance(initial({...single,tasks:[{...task('A'),checks}]},roles),'done');
+    const effect=next(state);
+    assert.ok(effect.kind==='check');
+    const result=apply(state,{kind:'skipped',id:effect.id,snapshot:effect.snapshot});
+    assert.equal(result.phase,checks.length?'blocked':'review');
+    if (!checks.length) assert.match(result.evidence.join(' '),/not executed/i);
+  }
+});
+
 test('check failure skips review; only saved approval unlocks dependent task', () => {
   let s = initial(plan, roles);
   const trace: string[] = [];

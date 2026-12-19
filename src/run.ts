@@ -1,3 +1,4 @@
+import { checkPath, readyCheck } from './checks.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
@@ -30,11 +31,15 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     return { kind: 'saved', id: action.id, snapshot: before.tree, commit };
   }
   if (action.kind === 'check' || action.kind === 'final-check') {
+    if (!action.checks.length) return { kind:'skipped', id:action.id, snapshot:before.tree };
     const evidence: string[] = [];
     for (const name of action.checks) {
       const check = ctx.checks[name];
       if (!Object.hasOwn(ctx.checks, name) || !check) return { kind: 'error', reason: 'Unapproved check' };
-      const exit = await (ctx.command ?? runProcess)({ ...check, cwd }, signal, hooks);
+      if (!await checkPath(cwd,check)) return {kind:'error',reason:name+': unsafe package or project path'};
+      const {argv,blocker} = readyCheck(check);
+      if (blocker) return {kind:'error',reason:name+': '+blocker};
+      const exit = await (ctx.command ?? runProcess)({ executable:check.executable, argv, cwd }, signal, hooks);
       if (exit.state === 'recovery-required') throw Error('recovery-required');
       signal.throwIfAborted();
       if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };
@@ -43,7 +48,7 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       evidence.push(`${name} passed`);
     }
     return { kind: 'checked', id: action.id, snapshot: before.tree, passed: true,
-      summary: evidence.join('; ') || 'No checks configured' };
+      summary: evidence.join('; ') };
   }
   const final = action.kind === 'final-review';
   const scope = final ? { tasks: state.plan.tasks.map(({ id, requirements, acceptance, scope, checks, dependsOn }) =>

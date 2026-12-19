@@ -39,6 +39,39 @@ Already staged files and changes in established projects are yours to handle man
 
 Verification is detected during preparation. For example, write “Run `node --test` after each task and at completion” in Markdown. The extension proposes a `unit` check for one recognized test runner (`node --test`, `npm test`, `pytest`, `cargo test` or `go test ./...`). Use inline backticks for the exact command. It also checks project metadata such as a package test script, pytest configuration, Cargo.toml or go.mod. Existing configured checks take precedence. Ambiguous or unknown runners are not automatically authorized. Review the commands shown before launch: scripts and tests run with your permissions.
 
+### Swift and custom checks
+
+For a new app, put each command in the plan at the stage that needs it. For example:
+
+```bash
+swift test --package-path Packages/GolfCore
+```
+
+Later, after creating the Xcode project:
+
+```bash
+xcodebuild test -project Golf.xcodeproj \
+  -scheme Golf \
+  -destination "platform=iOS Simulator,id=$SIMULATOR_UDID"
+```
+
+The first proposes `unit`; the second proposes `ios`. Neither project needs to exist yet. Use `swift test` for the repository root. Without an explicit unit command, discovery looks for a single root or nested `Package.swift`. Use an explicit path for multiple packages. Xcode also accepts `-workspace Golf.xcworkspace` and destinations such as `"platform=iOS Simulator,name=iPhone 16"`. Use the flag order shown, simple names, and repository-relative paths without symlinks. Conflicting commands for the same ID require manual configuration.
+
+**Custom commands:** Run `/orchestrate setup` and open the project-specific `settings.json` path printed at completion (not the repository's Pi settings). Edit its `checks` object, preserving other settings. For example:
+
+```json
+{
+  "checks": {
+    "unit": { "executable": "swift", "argv": ["test", "--package-path", "Packages/GolfCore"] },
+    "integration": { "executable": "dotnet", "argv": ["test", "Integration.Tests"] }
+  }
+}
+```
+
+Use those IDs in task `checks` or `finalChecks`. Configured IDs win independently. Arguments are literal, not shell commands. Only the exact Xcode simulator destination shown above substitutes an environment variable. Set `SIMULATOR_UDID` to a simulator UUID before launching Pi on macOS; list devices with `xcrun simctl list devices available`.
+
+**Validation is not execution.** You can validate on Windows. Missing required tools or simulator configuration block start, not plan approval. Install the tools on PATH or set up and validate on a compatible Mac with Xcode. Readiness does not run tests or prove a device is installed. Worktree-relative executables, project contents and simulator availability are verified at execution. Empty stages are skipped, not passed.
+
 Example structured plan for a repository with a Node test suite:
 
 ```json
