@@ -15,6 +15,12 @@ function brief(text: string, limit = 72) {
   return line.length > limit ? line.slice(0,limit-1) + '…' : line;
 }
 
+export function deferredSummary(plan: Plan) {
+  if (!plan.deferred?.length) return [];
+  return ['Deferred — not part of this run:', ...plan.deferred.map(d=>`  ${clean(d.id)}: ${clean(d.reason)}`),
+    'Resolve the gate and prepare again to continue.'];
+}
+
 export function validationSummary(plan: Plan, path: string, source: string, settings: Settings) {
   const { tasks, finalChecks } = plan;
   const titles = new Map<string,string>();
@@ -42,7 +48,7 @@ export function validationSummary(plan: Plan, path: string, source: string, sett
       lines.push(`${sameChecks ? 'After each task and at completion' : brief(id)}: ${clean(command)}`);
     }
   }
-  return lines.join('\n');
+  return [...lines,...deferredSummary(plan)].join('\n');
 }
 
 type Resume = Extract<Recovery, { proposed: State }>;
@@ -95,6 +101,7 @@ export function status(record: RecordV1 | null) {
   return [`${phase} · ${render(state, [])[0]}`, clean(ws.path),
     lastResult && `Last result: ${clean(lastResult)}`,
     reason && `Reason: ${clean(reason).slice(0, 240)}`,
+    ...deferredSummary(state.plan),
     phase === 'complete' ? `Ready for manual integration: ${clean(ws.branch)}` : undefined,
   ].filter(Boolean).join('\n');
 }

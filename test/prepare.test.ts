@@ -51,6 +51,33 @@ test('plan-only translation preserves source, criteria, dependency, checks and n
   assert.equal(approvals.length, 1);
 });
 
+test('fixture-only prefix keeps later gates out of execution; genuine blockers remain fatal',async()=>{
+  const f=fixture();
+  f.input.source='Fixtures can run independently. Live requires approval. Provision staging in parallel.';
+  const deferred=[{id:'live',reason:'roadmap.md: obtain device approval'}];
+  const proposal={...draft,tasks:[format],completion:['fixture tests'],finalChecks:['unit'],deferred};
+  f.input.translate=async(_model,prompt)=>{
+    assert.match(prompt,/optional.*parallel/i);
+    assert.match(prompt,/execution readiness/i);
+    assert.match(prompt,/deferred/i);
+    return proposal;
+  };
+  const plan=await prepare(f.input);
+  assert.deepEqual(plan.deferred,deferred);
+  assert.deepEqual(plan.tasks.map(t=>t.id),['format']);
+  for (const invalid of [
+    {...proposal,blockers:['roadmap.md:2: missing required scope']},
+    {...proposal,deferred:[{id:'format',reason:'needs approval'}]},
+    {...proposal,deferred:[{id:'later',reason:''}]},
+    {...proposal,tasks:[{...format,dependsOn:['live']}]},
+    {...proposal,tasks:[]},
+  ]) {
+    f.input.translate=async()=>invalid;
+    await assert.rejects(prepare(f.input),/Preparation blocked|deferred|Missing dependency|No tasks/i);
+  }
+  assert.equal(f.approvals.length,1);
+});
+
 test('translator sees plan-only as the confirmed methodology, not an extra stage or a ban on implementation', async () => {
   const f = fixture();
   f.input.source = 'Use plan-only mode. Implement exactly two tasks in order.\n' + source;

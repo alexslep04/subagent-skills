@@ -16,7 +16,8 @@ export const submissions = {
   plan: {
     name:'submit_plan', description:'Propose the tasks and checks for user approval, or flag unresolved blockers. Does not start work.',
     parameters:Type.Object({tasks:Type.Array(task),completion:strings,finalChecks:strings,
-      finalReview:optionalText,blockers:Type.Optional(strings)},{additionalProperties:false}),
+      finalReview:optionalText,blockers:Type.Optional(strings),
+      deferred:Type.Optional(Type.Array(Type.Object({id:Type.String(),reason:Type.String()},{additionalProperties:false})))},{additionalProperties:false}),
   },
   models: {
     name:'suggest_models', description:'Propose model assignments or partial changes for user approval. Omit unchanged roles. Clear an optional role with null.',

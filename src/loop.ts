@@ -20,6 +20,7 @@ export type Plan = {
   methodology: string;
   instructions: { path: string; fingerprint: string }[];
   tasks: Task[];
+  deferred?: { id:string; reason:string }[];
   finalChecks: string[];
   finalReview?: string;
   completion: string[];

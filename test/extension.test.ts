@@ -168,6 +168,33 @@ test('a three-phase roadmap submits the approved context and rejects changes dur
   assert.match(p.notes.at(-1)!,/Validated 3 tasks/);
 });
 
+test('deferred phases are visible at approval, launch and completion but never dispatched', {timeout:25000},async t=>{
+  const f=await roadmap(t);
+  const jobs:string[]=[];
+  const p=f.session(async job=>{
+    jobs.push(job.key.taskId);
+    if(job.key.stage==='implement') {
+      await writeFile(join(job.cwd,'one.txt'),'fixture work');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    return {key:job.key,decision:'approved'};
+  },{...draft,deferred:[{id:'live',reason:'Device approval required'}]});
+  await p.command('setup');
+  const select=p.ctx.ui.select;
+  let summary='';
+  p.ctx.ui.select=async (title,options,opts)=>{
+    if(options.includes('Approve plan')) summary=title;
+    return select(title,options,opts);
+  };
+  await p.command('validate roadmap.md');
+  assert.match(summary,/Deferred.*live.*Device approval required/s,p.notes.join(' '));
+  await p.command('start roadmap.md');
+  assert.match(p.confirmations.at(-1)!,/Deferred.*live/s);
+  for(let i=0;i<200 && !p.notes.some(n=>n.includes('Ready for manual integration'));i++) await new Promise(r=>setTimeout(r,75));
+  assert.match(p.notes.at(-1)!,/complete.*Deferred.*live.*prepare again/is);
+  assert.deepEqual(jobs,['one','one']);
+});
+
 test('linked file changed during launch prevents worktree creation',async t=>{
   const f=await roadmap(t);
   const p=f.session(undefined,draft);

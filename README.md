@@ -37,6 +37,18 @@ Already staged files and changes in established projects are yours to handle man
 5. `/orchestrate pause` — request cancellation in the owning session. **Wait for `paused` before editing.** Inspect the linked worktree, not the original checkout.
 6. `/orchestrate resume` — inspect the recovery proposal, changes and affected tasks before confirming. Recovery starts a fresh stage, not the old model conversation.
 
+### Roadmaps and linked plans
+
+Select the roadmap with `/orchestrate validate docs/plans/roadmap.md`. Use ordinary inline Markdown links such as `[Phase A](phase-a.md#tasks)` and `[Design](../specs/design.md)`. Commit the documents first. Links resolve from the file containing them. The resolver includes the whole linked document once, even for repeated anchors or circular links. It doesn't verify heading names.
+
+Before model submission, review the list of paths and roles. The root defines scope. Linked implementation plans can supply missing check IDs; explicit root checks and configured checks take precedence. Markdown in `specs/`, `reference/` and `design/` is supporting context, not a source of check commands. Linked JSON files are checked for existence and listed by path only. Changes to the Markdown contents or link graph require fresh preparation. Fixture contents aren't read or hashed by the resolver.
+
+- Only local inline `.md` and `.json` links are resolved. Remote URLs aren't fetched. Images, reference-style links, raw HTML and code examples aren't supported as dependency declarations.
+- All such local links must resolve. Missing files, paths outside the repository, symlinks, hidden paths and common credential filenames are rejected. Don't link sensitive material. Limits: 16 files including the root and fixture paths, six link levels, 256 KiB total Markdown.
+- Structured JSON plans and explicitly selected files outside the repository stay standalone.
+
+**Stopping points:** State what can proceed independently. For example, “Build and test with fixtures now. Provision staging in parallel. Stop before live testing until the device owner approves.” The translator can propose only the independent work and list later phases and their unmet requirements as **Deferred**. Check the boundary before approving. Missing requirements or unresolved gates affecting the proposed work still block preparation. Completion applies only to the approved portion. After resolving the gate, update the plan to identify remaining work and validate again; resume does not unlock deferred tasks.
+
 Verification is detected during preparation. For example, write “Run `node --test` after each task and at completion” in Markdown. The extension proposes a `unit` check for one recognized test runner (`node --test`, `npm test`, `pytest`, `cargo test` or `go test ./...`). Use inline backticks for the exact command. It also checks project metadata such as a package test script, pytest configuration, Cargo.toml or go.mod. Existing configured checks take precedence. Ambiguous or unknown runners are not automatically authorized. Review the commands shown before launch: scripts and tests run with your permissions.
 
 ### Swift and custom checks

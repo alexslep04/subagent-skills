@@ -11,7 +11,7 @@ import { prepare, type Approval } from '../src/prepare.ts';
 import { ensureGit, requireReady } from '../src/readiness.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
-import { clean, label, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
+import { clean, deferredSummary, label, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
 
 const actions = ['setup','validate','start','status','pause','resume'];
 const widget = 'subagent-skills';
@@ -112,7 +112,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
         `Source: ${path} · ${candidate.methodology}`, ...candidate.instructions.map(i => i.path),
         ...candidate.tasks.map(t => `${t.id} ← ${t.dependsOn.join(', ') || 'ready'}: ${t.requirements}\n  ${t.scope.join(', ')} · ${t.acceptance.join('; ')} · checks: ${t.checks.join(', ')}`),
         `Completion: ${candidate.completion.join('; ')} · checks: ${candidate.finalChecks.join(', ')} · branch review: ${candidate.finalReview ? 'yes' : 'no'}`,
-        settingsSummary(config),
+        ...deferredSummary(candidate), settingsSummary(config),
       ].map(clean).join('\n'), { signal });
     },
     save: async approval => {
@@ -140,6 +140,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   const branch = `orchestrate/${plan.runId}`;
   if (!await ui.confirm('Start autonomous development?', [
     `${path} · ${plan.methodology} · ${plan.tasks.length} tasks`, `New branch: ${branch} at ${head}`,
+    ...deferredSummary(plan),
     `Scope: ${plan.tasks.flatMap(t => t.scope).join(', ')}`, settingsSummary(config),
     `Stage instructions: ${plan.instructions.map(i => i.path).join(', ') || 'approved plan and built-in defaults'}. No automatic context files.`,
     `Worker tools: ${resources.workerTools.join(', ')}. Reviewer: read, grep, find, ls.`,
