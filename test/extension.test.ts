@@ -21,6 +21,7 @@ async function fixture(t: TestContext, unborn = false) {
   await writeFile(source, JSON.stringify(draft));
   const store = await openStore(data, f.root);
   let calls = 0;
+  const prompts:string[]=[];
   function session(agent?: RunContext['agent'], translation?: unknown) {
     type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
     const commands = new Map<string, Handler>();
@@ -36,6 +37,7 @@ async function fixture(t: TestContext, unborn = false) {
       model, thinkingLevel: 'off', scopedModels: [], getSystemPromptOptions: () => ({ skills: [] }),
       modelRegistry: { getAvailable: () => [model], find: () => model,
         streamSimple: (_model:unknown, request:{systemPrompt:string;tools:{name:string}[];messages:{content:string}[]}) => {
+          prompts.push(request.messages[0]!.content);
           calls++; if (!translation) throw Error('unexpected inference');
           assert.doesNotMatch(request.systemPrompt+request.messages[0]!.content,/respond only|return JSON|to a JSON object|Shape:/i);
           const name=request.tools[0]!.name;
@@ -62,7 +64,7 @@ async function fixture(t: TestContext, unborn = false) {
       command: (args: string) => commands.get('orchestrate')!(args, ctx),
       event: async (name: string, e = {}) => events.get(name)?.(e,ctx) };
   }
-  return { ...f, store, session, source, calls: () => calls };
+  return { ...f, store, session, source, prompts, calls: () => calls };
 }
 
 test('one command; missing setup and status do not start inference or create a workspace', async t => {
@@ -106,6 +108,78 @@ test('missing final tooling warns on validation and blocks start without creatin
   assert.match(p.notes.at(-1)!,/Execution blocked.*missing-tool-999/s);
   assert.equal(await f.store.read(),null);
   assert.ok(!p.confirmations.some(c=>c.includes('Start autonomous')));
+});
+
+async function roadmap(t:TestContext) {
+  const f=await fixture(t);
+  const detail=join(f.root,'phase.md');
+  await writeFile(join(f.root,'roadmap.md'),'[phase](phase.md)');
+  await writeFile(detail,'Task one\nnode --test');
+  await git(f.root,'add','.');
+  await git(f.root,'commit','-m','roadmap');
+  return {...f,detail};
+}
+
+test('consent lists linked inputs; changed details require new translation and approval',async t=>{
+  const f=await roadmap(t);
+  const p=f.session(undefined,{...draft,finalChecks:['unit']});
+  await p.command('setup');
+  const confirm=p.ctx.ui.confirm;
+  p.ctx.ui.confirm=async(title,body)=>{
+    assert.match(body,/implementation.*phase.md/i);
+    return false;
+  };
+  await p.command('validate roadmap.md');
+  assert.match(p.notes.at(-1)!,/cancelled/i);
+  assert.equal(f.calls(),0);
+  p.ctx.ui.confirm=confirm;
+  await p.command('validate roadmap.md');
+  assert.match(p.notes.at(-1)!,/Validated/);
+  assert.equal(f.calls(),1);
+  await writeFile(f.detail,'Different detail\nnode --test');
+  await git(f.root,'commit','-am','changed');
+  await p.command('validate roadmap.md');
+  assert.equal(f.calls(),2);
+});
+
+test('a three-phase roadmap submits the approved context and rejects changes during approval',async t=>{
+  const f=await roadmap(t);
+  await writeFile(f.detail,'[B](b.md) [C](c.md) [fixture](sample.json)\nnode --test');
+  await writeFile(join(f.root,'b.md'),'B requires A');
+  await writeFile(join(f.root,'c.md'),'C requires B');
+  await writeFile(join(f.root,'sample.json'),'DO NOT TRANSMIT');
+  await git(f.root,'add','.');
+  await git(f.root,'commit','-m','phases');
+  const tasks=['a','b','c'].map((id,i,ids)=>({...draft.tasks[0]!,id,dependsOn:i?[ids[i-1]!]:[]}));
+  const p=f.session(undefined,{...draft,tasks,finalChecks:['unit']});
+  await p.command('setup');
+  const select=p.ctx.ui.select;
+  p.ctx.ui.select=async (title,options,opts)=>{
+    if(options.includes('Approve plan')) await writeFile(f.detail,'Changed while reviewing');
+    return select(title,options,opts);
+  };
+  await p.command('validate roadmap.md');
+  assert.match(f.prompts[0]!,/B requires A.*C requires B/s);
+  assert.doesNotMatch(f.prompts[0]!,/DO NOT TRANSMIT/);
+  assert.match(p.notes.at(-1)!,/changed during approval/i);
+  await git(f.root,'restore','phase.md');
+  p.ctx.ui.select=select;
+  await p.command('validate roadmap.md');
+  assert.match(p.notes.at(-1)!,/Validated 3 tasks/);
+});
+
+test('linked file changed during launch prevents worktree creation',async t=>{
+  const f=await roadmap(t);
+  const p=f.session(undefined,draft);
+  await p.command('setup');
+  p.ctx.ui.confirm=async title=>{
+    if(title.includes('Start autonomous')) await writeFile(f.detail,'Changed');
+    return true;
+  };
+  await p.command('start roadmap.md');
+  for(let i=0;i<100 && !p.notes.some(n=>n.includes('plan changed'));i++) await new Promise(r=>setTimeout(r,50));
+  assert.match(p.notes.join(' '),/plan changed/i);
+  assert.equal(await f.store.read(),null);
 });
 
 test('Markdown preparation discovers unit, shows progress and reuses translation after declined mapping', async t=>{
@@ -172,7 +246,9 @@ test('validate offers a compact mapping and optional details without changing st
 });
 
 for (const stop of ['pause','reload','new','quit']) test(`responsive while working; ${stop} stops and records pause`, { timeout: 20000 }, async t => {
-  const f = await fixture(t);
+  const linked = stop === 'reload';
+  const f = linked ? await roadmap(t) : await fixture(t);
+  const path = linked ? 'roadmap.md' : f.source;
   const started = Promise.withResolvers<void>();
   let launches = 0;
   const p = f.session(async (_job, signal, hooks) => {
@@ -180,11 +256,11 @@ for (const stop of ['pause','reload','new','quit']) test(`responsive while worki
     hooks.onStdout?.(Buffer.from('SECRET_FIXTURE'));
     started.resolve();
     return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
-  });
+  },linked ? draft : undefined);
   await p.command('setup');
-  await p.command(`validate ${f.source}`);
+  await p.command(`validate ${path}`);
   assert.equal(await f.store.read(), null);
-  await p.command(`start ${f.source}`);
+  await p.command(`start ${path}`);
   assert.ok(p.confirmations.some(s => s.includes('orchestrate/') && s.includes('fixture/agent') && s.includes('one.txt')), p.notes.join('\n'));
   await started.promise;
   await p.command('start');
@@ -204,8 +280,8 @@ for (const stop of ['pause','reload','new','quit']) test(`responsive while worki
   const reopened = f.session();
   await reopened.event('session_start');
   assert.match(reopened.notes.join(' '), /resume/);
-  assert.equal(f.calls(), 0);
-  await writeFile(f.source, JSON.stringify({ ...draft, completion: ['new requirement'] }));
+  assert.equal(f.calls(), linked ? 1 : 0);
+  await writeFile(linked ? join(f.root,'phase.md') : f.source, JSON.stringify({ ...draft, completion: ['new requirement'] }));
   await reopened.command('resume');
   for (let i = 0; i < 100 && !reopened.notes.some(n => /changed/i.test(n)); i++) {
     await new Promise(resolve => setTimeout(resolve, 50));

@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { resolvePlanContext } from '../src/plan-context.ts';
+import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
 import { discoverChecks, readyCheck } from '../src/checks.ts';
@@ -46,6 +47,8 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   const run: RunContext = { resources, agent: options.agent, checks: config.checks, store };
   const methods = await methodologies(ctx);
   const ui = ctx.ui;
+  const root = (await git(ctx.cwd,['rev-parse','--show-toplevel'])).trimEnd();
+  const fingerprint = async (file:string) => sha((await resolvePlanContext(root,file)).source);
   if (action === 'resume') {
     if (!prior || !cached || cached.plan.runId !== prior.state.plan.runId) throw Error('No matching run checkpoint to resume');
     if (JSON.stringify(config.roles) !== JSON.stringify(prior.state.roles)) throw Error('Model assignments changed; restore the approved roles');
@@ -57,13 +60,17 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     if (!method && plan.methodology !== 'plan-only') throw Error('Selected methodology unavailable');
     const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
       .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
-    run.resume = { sourceFingerprint: sha(await readFile(cached.path,'utf8')), instructions,
+    run.resume = { sourceFingerprint: await fingerprint(cached.path), instructions,
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
         const summary = resumeSummary(prior,proposal);
         while (!signal.aborted) {
           const choice = await ui.select(summary,['Resume','View details','Cancel'],{signal});
-          if (choice !== 'View details') return choice === 'Resume' && !signal.aborted;
+          if (choice !== 'View details') {
+            if (choice !== 'Resume' || signal.aborted) return false;
+            if (await fingerprint(cached.path) !== plan.sourceFingerprint) throw Error('Plan changed during resume');
+            return true;
+          }
           const details = [status(prior),proposal.reason,...resumeImpact(proposal),settingsSummary(config)];
           if (proposal.diff) details.push('Diff preview (up to 2,000 characters):',...proposal.diff.split('\n').map(clean));
           if (await ui.select(details.join('\n'),['Back','Cancel'],{signal}) !== 'Back') return false;
@@ -74,20 +81,19 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   }
   const path = await chooseFile(ctx, arg, cached?.path);
   await requireReady(ctx.cwd,path);
-  const source = await readFile(path,'utf8');
+  const {source,rootSource,implementations,inventory} = await resolvePlanContext(root,path);
   const { head, tree } = await startingPoint(ctx.cwd);
-  const root = (await git(ctx.cwd,['rev-parse','--show-toplevel'])).trimEnd();
   const configured = config.checks;
-  config.checks = run.checks = await discoverChecks(root,source,configured);
+  config.checks = run.checks = await discoverChecks(root,rootSource,configured,implementations);
   const inferred = Object.fromEntries(Object.entries(config.checks).filter(([id])=>!Object.hasOwn(configured,id)));
   const reuse = cached?.path === path && cached.plan.runId !== prior?.state.plan.runId ? cached : undefined;
-  const plan = await prepare({ source, format: /\.json$/i.test(path) ? 'structured' : 'markdown',
+  const plan = await prepare({ source, rootSource, format: /\.json$/i.test(path) ? 'structured' : 'markdown',
     runId: reuse?.plan.runId ?? randomUUID(), baseline: tree, cached: reuse,
     settings: config, resources: methods, active: models(ctx).active,
     choose: async ({ suggested, available }) => (await ui.select('Confirm methodology',
       [suggested,...available.filter(m => m !== suggested)], { signal })) ?? null,
     translations: file(join(store.dir,'translation.json')),
-    consent: (model,method) => ui.confirm('Prepare execution?', `Send ${path} and available check IDs to ${label(model)}? Method: ${method}`, { signal }),
+    consent: (model,method) => ui.confirm('Prepare execution?', [`Send ${clean(path)} and available check IDs to ${label(model)}? Method: ${method}`,...inventory.map(clean)].join('\n'), { signal }),
     translate: async (model,prompt) => {
       const started = Date.now();
       const show = () => ui.setWidget(widget,[`Translating plan · ${label(model)} · ${Math.floor((Date.now()-started)/1000)}s`]);
@@ -98,7 +104,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     },
     approve: async candidate => {
       if (action === 'validate') {
-        const choice = await ui.select(validationSummary(candidate,path,source,config),
+        const choice = await ui.select(validationSummary(candidate,path,rootSource,config),
           ['Approve plan','View full details','Cancel'], { signal });
         if (choice !== 'View full details') return choice === 'Approve plan';
       }
@@ -114,6 +120,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       try {
         const current = await store.read();
         if (current && current.phase !== 'complete') throw Error('Another execution started');
+        if (await fingerprint(path) !== approval.plan.sourceFingerprint) throw Error('Plan changed during approval; validate again');
         await saved.save({ ...approval, path, inferred });
       } finally { await store.release(lease); }
     },
@@ -142,7 +149,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     signal.throwIfAborted();
     const approved = await saved.read();
     if (approved?.path !== path || JSON.stringify(approved.plan) !== JSON.stringify(plan) ||
-        sha(await readFile(path,'utf8')) !== plan.sourceFingerprint) {
+        await fingerprint(path) !== plan.sourceFingerprint) {
       throw Error('Approval or plan changed; validate again');
     }
     return openWorkspace(ctx.cwd,plan.runId,head,path);

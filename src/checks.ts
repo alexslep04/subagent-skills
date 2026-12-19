@@ -92,9 +92,11 @@ async function packages(root: string, add: (check: Check) => void, dir = '') {
   }
 }
 
-export async function discoverChecks(root: string, source: string, configured: Checks): Promise<Checks> {
+export async function discoverChecks(root: string, source: string, configured: Checks, linked: string[] = []): Promise<Checks> {
   const candidates = new Map<string,Map<string,Check>>();
+  const explicit = new Set<string>();
   function add(id: string, check: Check) {
+    if (explicit.has(id)) return;
     if (!candidates.has(id)) candidates.set(id,new Map());
     candidates.get(id)!.set(JSON.stringify(check),check);
   }
@@ -111,8 +113,14 @@ export async function discoverChecks(root: string, source: string, configured: C
     const ios = xcode(text);
     if (ios) add('ios',ios);
   }
-  for (const match of source.matchAll(/`([^`\n]+)`/g)) recognize(match[1]!.trim());
-  for (const line of source.replace(/[ \t]+\\\r?\n[ \t]*/g,' ').split(/\r?\n/)) recognize(line.trim());
+  function scan(text: string) {
+    for (const match of text.matchAll(/`([^`\n]+)`/g)) recognize(match[1]!.trim());
+    for (const line of text.replace(/[ \t]+\\\r?\n[ \t]*/g,' ').split(/\r?\n/)) recognize(line.trim());
+  }
+  scan(source);
+  // A roadmap can define the repository-level command for package-local subplans.
+  for (const id of candidates.keys()) explicit.add(id);
+  for (const detail of linked) scan(detail);
   if (!Object.hasOwn(configured,'unit') && !explicitUnit && !candidates.has('unit')) {
     const fixed = (name: string) => add('unit',runners.get(name)!);
     async function metadata(path: string) {
