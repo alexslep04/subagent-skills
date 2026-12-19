@@ -124,7 +124,7 @@ export async function configure(ctx: Context, data: string, dir: string, signal:
       return { action: choice === 'Accept' ? 'accept' : choice === 'Manual' ? 'manual' : 'cancel' };
     },
   });
-  ui.notify(saved ? 'Model assignments saved. Verification checks will be detected from your plan and project.' : 'Setup cancelled.');
+  ui.notify(saved ? `Model assignments saved. Verification checks will be detected from your plan and project. Custom checks: edit ${join(dir,'settings.json')}` : 'Setup cancelled.');
 }
 
 // Only explicit stage files are loaded. Never inject the coordinating SKILL.md into a child.

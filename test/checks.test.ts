@@ -1,9 +1,46 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { repo } from './fixtures/repo.ts';
 import { discoverChecks } from '../src/checks.ts';
+
+const swift = 'swift test --package-path Packages/GolfCore';
+const ios = 'xcodebuild test -project Golf.xcodeproj -scheme Golf -destination "platform=iOS Simulator,id=$SIMULATOR_UDID"';
+
+test('greenfield Swift and multiline Xcode checks are independent proposals',async t=>{
+  const f=await repo(); t.after(f.cleanup);
+  const source='Run `'+swift+'`\n'+ios.replaceAll(' -',' \\\n  -');
+  const checks=await discoverChecks(f.root,source,{});
+  assert.deepEqual(checks.unit,{executable:'swift',argv:['test','--package-path','Packages/GolfCore']});
+  assert.deepEqual(checks.ios,{executable:'xcodebuild',argv:['test','-project','Golf.xcodeproj','-scheme','Golf','-destination','platform=iOS Simulator,id=$SIMULATOR_UDID']});
+  const unit={executable:'custom',argv:[]};
+  assert.deepEqual(await discoverChecks(f.root,source,{unit}),{unit,ios:checks.ios});
+  const workspace=ios.replace('-project Golf.xcodeproj','-workspace Golf.xcworkspace');
+  assert.equal((await discoverChecks(f.root,workspace,{})).ios?.argv[1],'-workspace');
+  assert.deepEqual(await discoverChecks(f.root,workspace+'\n'+ios,{ios:unit}),{ios:unit});
+  assert.deepEqual(await discoverChecks(f.root,workspace+'\n'+ios,{}),{});
+});
+
+test('Swift discovery rejects shell text, escapes and ambiguous package paths',async t=>{
+  const f=await repo(); t.after(f.cleanup);
+  for(const source of [swift+' && echo bad',swift+'\nswift test',swift+'/../Outside',ios+'; echo bad',
+    ios.replace('Golf.xcodeproj','../Golf.xcodeproj'),ios.replace('$SIMULATOR_UDID','$(id)'),
+    ...['/tmp','C:/tmp','--help','a//b','$(id)'].map(p=>'swift test --package-path '+p)]) {
+    assert.deepEqual(await discoverChecks(f.root,source,{}),{},source);
+  }
+  assert.deepEqual((await discoverChecks(f.root,'swift test',{})).unit?.argv,['test']);
+});
+
+test('Swift metadata handles nested and root manifests without guessing',async t=>{
+  const f=await repo(); t.after(f.cleanup);
+  await mkdir(join(f.root,'Packages/Core'),{recursive:true});
+  await writeFile(join(f.root,'Packages/Core/Package.swift'),'');
+  assert.deepEqual((await discoverChecks(f.root,'',{})).unit?.argv,['test','--package-path','Packages/Core']);
+  await writeFile(join(f.root,'Package.swift'),'');
+  assert.deepEqual(await discoverChecks(f.root,'',{}),{});
+  assert.deepEqual((await discoverChecks(f.root,'swift test',{})).unit?.argv,['test']);
+});
 
 test('sample plan discovers unit without parsing shell text or overriding manual checks',async t=>{
   const f=await repo(); t.after(f.cleanup);
