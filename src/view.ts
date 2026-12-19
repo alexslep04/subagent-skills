@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import { next, type Plan, type State } from './loop.ts';
+import { next, stallLimit, usingFallback, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
 import { retryableCheck, type Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
@@ -87,27 +87,34 @@ export function resumeSummary(prior: RecordV1, proposal: Resume) {
   return [...lines,...resumeImpact(proposal,true)].join('\n');
 }
 
+function attemptLabel(state:State) {
+  if (state.autonomy) return `autonomous · attempt ${state.attempt} · ${state.autonomy.stalls}/${stallLimit} stalled`;
+  return usingFallback(state) ? 'fallback' : `revision ${state.attempt-1}/2`;
+}
+
 export function render(state: State, events: SafeEvent[]): string[] {
   const action = next(state);
   const progress = `${state.history.length}/${state.plan.tasks.length}`;
   const parts = [progress, state.task && clean(state.task.id).slice(0,64), action.kind];
   if ('model' in action) parts.push(label(action.model));
-  if (state.task) parts.push(state.attempt > 3 ? 'fallback' : `revision ${state.attempt - 1}/2`);
+  if (state.task) parts.push(attemptLabel(state));
   return [parts.filter(Boolean).join(' · '), ...events.slice(-3).map(event => `  › ${event}`)];
 }
 export function status(record: RecordV1 | null, details = false) {
   if (!record) return 'No orchestration run. Use /orchestrate setup, then /orchestrate start.';
   const { state, ws, phase, reason, lastResult, unapprovedPaths = [] } = record;
-  const { task, plan, attempt, roles } = state;
+  const { task, plan, roles } = state;
   const action = next(state);
   const progress = `${state.history.length}/${plan.tasks.length} tasks`;
   const lines = [[phase, task && brief(task.id,40), progress].filter(Boolean).join(' · ')];
   if ('model' in action && action.kind !== 'implement') {
     lines.push(`Reviewer: ${label(action.model)}`);
   } else if (task) {
-    lines.push(attempt > 3 && roles.fallback ? `Fallback: ${label(roles.fallback)}` :
-      `Worker: ${label(roles.worker)} · revision ${attempt-1}/2`);
+    const fallback=usingFallback(state) && roles.fallback;
+    lines.push(fallback ? `Fallback: ${label(fallback)}` : `Worker: ${label(roles.worker)}`);
+    if (!fallback && !state.autonomy) lines[1]+=' · '+attemptLabel(state);
   }
+  if (task && state.autonomy) lines.push(attemptLabel(state));
   if (action.kind !== 'blocked' && action.kind !== 'complete') lines.push('Stage: '+action.kind);
   if (reason) lines.push('Reason: '+clean(reason).slice(0,240));
   if (retryableCheck(record)) {

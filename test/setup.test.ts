@@ -111,6 +111,15 @@ test('new project reuses personal defaults; stale defaults cannot silently selec
   assert.deepEqual(f.writes, [project]);
 });
 
+test('autonomous execution is an explicit project preference, never a personal default',async()=>{
+  const f=fixture();
+  f.ctx.configure=async()=>({...project,executionMode:'autonomous'});
+  const result=await setup(f.ctx);
+  assert.equal(result?.executionMode,'autonomous');
+  assert.deepEqual(f.writes,[defaults,{...project,executionMode:'autonomous'}]);
+  assert.equal((await setup(fixture().ctx))?.executionMode ?? 'bounded','bounded');
+});
+
 test('automatic fallback requires both a selected model and an explicit project opt-in', async () => {
   const f = fixture(defaults);
   f.ctx.configure = async () => ({ ...project, fallbackEnabled: true });

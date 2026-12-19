@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import { join } from 'node:path';
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { git, repo } from './fixtures/repo.ts';
 import { register } from '../extensions/orchestrate.ts';
@@ -94,6 +94,29 @@ test('validate and start explain missing baseline; setup can create it without i
   assert.equal(f.calls(),0);
 });
 
+test('setup persists autonomous mode only in the project and previews it at launch',async t=>{
+  const f=await fixture(t);
+  const p=f.session(async job=>({key:job.key,decision:'blocked',reason:'Worker reported a blocker'}));
+  const select=p.ctx.ui.select;
+  p.ctx.ui.select=async(title,options,opts)=>{
+    if(options.includes('Autonomous')) {
+      assert.match(title,/3 stalled/i);
+      return 'Autonomous';
+    }
+    return select(title,options,opts);
+  };
+  await p.command('setup');
+  const settings=JSON.parse(await readFile(join(f.store.dir,'settings.json'),'utf8'));
+  assert.equal(settings.executionMode,'autonomous');
+  assert.doesNotMatch(await readFile(join(f.dir,'user','models.json'),'utf8'),/executionMode/);
+  await p.command('start '+f.source);
+  assert.match(p.confirmations.at(-1)!,/Execution mode: autonomous/);
+  for(let i=0;i<160 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,60));
+  assert.ok((await f.store.read())?.state.autonomy);
+  assert.match(p.notes.at(-1)!,/autonomous.*0\/3 stalled/i);
+  assert.doesNotMatch(p.notes.at(-1)!,/revision/);
+});
+
 test('missing final tooling warns on validation and blocks start without creating a run', async t=>{
   const f=await fixture(t);
   const p=f.session();
@@ -107,7 +130,7 @@ test('missing final tooling warns on validation and blocks start without creatin
   await p.command('start '+f.source);
   assert.match(p.notes.at(-1)!,/Execution blocked.*missing-tool-999/s);
   assert.equal(await f.store.read(),null);
-  assert.ok(!p.confirmations.some(c=>c.includes('Start autonomous')));
+  assert.ok(!p.confirmations.some(c=>c.includes('Start development')));
 });
 
 async function roadmap(t:TestContext) {
@@ -228,7 +251,7 @@ test('linked file changed during launch prevents worktree creation',async t=>{
   const p=f.session(undefined,draft);
   await p.command('setup');
   p.ctx.ui.confirm=async title=>{
-    if(title.includes('Start autonomous')) await writeFile(f.detail,'Changed');
+    if(title.includes('Start development')) await writeFile(f.detail,'Changed');
     return true;
   };
   await p.command('start roadmap.md');
@@ -292,11 +315,11 @@ test('validate offers a compact mapping and optional details without changing st
   const direct = f.session();
   direct.ctx.ui.confirm=async (title,body)=>{
     direct.confirmations.push(title+' '+body);
-    return title !== 'Start autonomous development?';
+    return title !== 'Start development?';
   };
   await direct.command(`start ${f.source}`);
   assert.ok(direct.confirmations.some(c=>c.startsWith('Approve task mapping?')));
-  assert.ok(direct.confirmations.some(c=>c.startsWith('Start autonomous development?')));
+  assert.ok(direct.confirmations.some(c=>c.startsWith('Start development?')));
   assert.equal(await f.store.read(),null);
 });
 

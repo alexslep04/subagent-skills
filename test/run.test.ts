@@ -78,6 +78,26 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
   }
 });
 
+test('driver persists progress from split check summaries without saving private output',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  ctx.start!.state=initial(state.plan,state.roles,'autonomous');
+  let count=0;
+  ctx.agent=async job=>{
+    if(job.key.stage!=='implement') return {key:job.key,decision:'approved'};
+    await writeFile(join(ws.path,'B.txt'),'revision '+(++count));
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async(_spec,_signal,hooks)=>{
+    hooks.onStdout?.(Buffer.from('PRIVATE_RESULT\nExecuted 10 tests, wi'));
+    hooks.onStdout?.(Buffer.from('th '+(5-count)+' failures\n'));
+    return {state:'exited',code:count<5?1:0,signal:null};
+  };
+  const done=await drive(ctx,fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(count,5);
+  assert.doesNotMatch(JSON.stringify(await store.read()),/PRIVATE_RESULT/);
+});
+
 test('a missing relative executable fails at spawn without spending revisions or reporting a pass',async t=>{
   const {ctx,ws,store}=await setup(t);
   ctx.checks.unit={executable:'./missing-tool-123',argv:['test']};

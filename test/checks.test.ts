@@ -64,6 +64,17 @@ test('Xcode readiness resolves only a validated simulator ID in one destination 
   assert.equal(check.argv.at(-1),'platform=iOS Simulator,id=$SIMULATOR_UDID');
 });
 
+test('extracts only comparable numeric test summaries, never arbitrary numbers from logs',async()=>{
+  const {testCounts}=await import('../src/checks.ts');
+  for(const output of ['Executed 16 tests, with 2 failures (0 unexpected) in 1.2 seconds',
+    '# tests 16\n# pass 14\n# fail 2\n','ℹ tests 16\nℹ fail 2','Tests: 2 failed, 14 passed, 16 total',
+    '=== 2 failed, 14 passed in 0.14s ===']) {
+    assert.deepEqual(testCounts(output),{total:16,failed:2});
+  }
+  for (const text of ['PRIVATE: 12 failures','Executed 3 tests, with 5 failures','Executed 3 tests, with 0 failures'])
+    assert.equal(testCounts(text),undefined);
+});
+
 test('toolchain errors are specific to the executable, not generic compiler or test failures', async()=>{
   const {toolchainIssue}=await import('../src/checks.ts');
   const missing="<unknown>:0: error: unable to load standard library for target 'x86_64-unknown-windows-msvc'";

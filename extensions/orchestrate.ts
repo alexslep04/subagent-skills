@@ -138,7 +138,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   }
   if (warning) throw Error(warning.trim());
   const branch = `orchestrate/${plan.runId}`;
-  if (!await ui.confirm('Start autonomous development?', [
+  if (!await ui.confirm('Start development?', [
     `${path} · ${plan.methodology} · ${plan.tasks.length} tasks`, `New branch: ${branch} at ${head}`,
     ...deferredSummary(plan),
     `Scope: ${plan.tasks.flatMap(t => t.scope).join(', ')}`, settingsSummary(config),
@@ -146,7 +146,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     `Worker tools: ${resources.workerTools.join(', ')}. Reviewer: read, grep, find, ls.`,
     'Checks and worker shell have your OS permissions. A linked worktree is not a sandbox.',
   ].join('\n'), { signal })) return;
-  run.start = { state: initial(plan,config.roles), ws: async () => {
+  run.start = { state: initial(plan,config.roles,config.executionMode), ws: async () => {
     signal.throwIfAborted();
     const approved = await saved.read();
     if (approved?.path !== path || JSON.stringify(approved.plan) !== JSON.stringify(plan) ||

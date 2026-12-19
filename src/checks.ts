@@ -30,6 +30,23 @@ function installed(executable: string) {
   });
 }
 
+// A summary is a retry hint only. It never overrides the exit code or review.
+export function testCounts(text:string) {
+  let total=0,failed=0;
+  for (const line of text.split(/\r?\n/)) {
+    const swift=/^\s*Executed (\d+) tests?, with (\d+) failures?\b/.exec(line);
+    const jest=/^Tests:\s+(\d+) failed,.*? (\d+) total\s*$/.exec(line);
+    const pytest=/^=*\s*(\d+) failed, (\d+) passed in [\d.]+s[ =]*$/.exec(line);
+    const tap=/^(?:#|ℹ) (tests|fail) (\d+)\s*$/.exec(line);
+    if (swift) { total=Number(swift[1]); failed=Number(swift[2]); }
+    if (jest) { total=Number(jest[2]); failed=Number(jest[1]); }
+    if (pytest) { failed=Number(pytest[1]); total=failed+Number(pytest[2]); }
+    if (tap?.[1]==='tests') {total=Number(tap[2]);failed=0;}
+    if (tap?.[1]==='fail') failed=Number(tap[2]);
+  }
+  if (Number.isSafeInteger(total) && failed>0 && failed<=total) return {total,failed};
+}
+
 // Only recognize tool startup diagnostics. Compiler errors, assertions and
 // unknown nonzero exits remain implementation failures. Never return log text.
 export function toolchainIssue(executable:string, output:string):string | undefined {

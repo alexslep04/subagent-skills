@@ -74,6 +74,58 @@ test('re-review uses methodology instructions and routes feedback and evidence',
   assert.partialDeepStrictEqual(next(run(initial(single, roles), 'done','fail')), { kind: 'implement', feedback: ['test evidence'] });
 });
 
+const autoRoles={...roles,fallback:reviewer,fallbackEnabled:true};
+function failed(s:State,failed:number,total=20,passed=0) {
+  const checking=advance(s,'done');
+  const effect=next(checking);
+  assert.ok(effect.kind==='check');
+  return apply(checking,{kind:'checked',id:effect.id,snapshot:effect.snapshot,passed:false,summary:'failed',
+    progress:{passed,failed,total}});
+}
+
+test('autonomous improvements extend the worker and fallback; next task resets to the worker',()=>{
+  let s=initial(plan,autoRoles,'autonomous');
+  for (const n of [12,9,7,5,3]) s=failed(s,n);
+  assert.partialDeepStrictEqual(next(s),{kind:'implement',role:'worker'});
+  assert.equal(s.autonomy?.stalls,0);
+  for (const n of [5,3,4]) s=failed(s,n);
+  assert.partialDeepStrictEqual(next(s),{kind:'implement',role:'fallback'});
+  for (const n of [3,2,2,2,1]) s=failed(s,n);
+  assert.partialDeepStrictEqual(next(s),{kind:'implement',role:'fallback'});
+  s=run(s,'done','pass','changes_requested');
+  assert.equal(s.autonomy?.stalls,0);
+  s=run(s,'done','pass','approved','saved');
+  assert.partialDeepStrictEqual(next(s),{kind:'implement',role:'worker',taskId:'B'});
+  assert.equal(s.attempt,1);
+  assert.equal(s.autonomy?.best,undefined);
+});
+
+test('three stalls per authorized model stop; shrinking suites and changed snapshots are not progress',()=>{
+  for(const enabled of [false,true]){
+    let s=initial(single,{...autoRoles,fallbackEnabled:enabled},'autonomous');
+    s=failed(failed(failed(s,5),4,16),2,12);
+    if(enabled){
+      assert.partialDeepStrictEqual(next(s),{kind:'implement',role:'fallback'});
+      s=run(s,'done','fail','done','fail','done','fail');
+    }
+    assert.equal(s.phase,'blocked');
+    assert.match(s.reason!,/stalled/i);
+  }
+});
+
+test('autonomous mode counts later checks but not repeated changes requested at review',()=>{
+  const two={...single,tasks:[{...task('A'),checks:['unit','integration']}]};
+  let s=initial(two,roles,'autonomous');
+  s=failed(failed(s,1),1);
+  s=failed(s,10,20,1);
+  assert.equal(s.autonomy?.stalls,0);
+  s=run(s,'done','pass','changes_requested');
+  assert.equal(s.autonomy?.stalls,0);
+  for(let i=0;i<3;i++) s=run(s,'done','pass','changes_requested');
+  assert.equal(s.phase,'blocked');
+  assert.equal(s.history.length,0);
+});
+
 for (const enabled of [false,true]) test(`bounded attempts with fallback enabled=${enabled}`, () => {
   let s = initial(single, { ...roles, fallback: reviewer, fallbackEnabled: enabled });
   const attempts: string[] = [];

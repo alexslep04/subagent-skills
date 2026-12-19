@@ -3,7 +3,7 @@ import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { discover, resolve, setup, type Candidate, type Personal, type Project, type Settings } from './setup.ts';
+import { discover, executionMode, resolve, setup, type Candidate, type Personal, type Project, type Settings } from './setup.ts';
 import type { Binding } from './pi.ts';
 import type { Methodology } from './prepare.ts';
 import { clean, label } from './view.ts';
@@ -61,9 +61,10 @@ export async function infer(ctx: Context, binding: Binding, prompt: string, sign
   return submission(response,tool);
 }
 
-export function settingsSummary({ roles, checks }: Settings) {
+export function settingsSummary({ roles, checks, executionMode='bounded' }: Settings) {
   const lines = (['worker','reviewer','architect','fallback'] as const).map(role =>
     `${role}: ${roles[role] ? label(roles[role]) : 'none'}`);
+  lines.push(`Execution mode: ${executionMode}`);
   lines.push(`Automatic fallback: ${roles.fallbackEnabled ? 'enabled' : 'disabled'}`);
   for (const [id,check] of Object.entries(checks)) {
     const command = [check.executable,...check.argv].map(arg=>/^[\w./:-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
@@ -85,7 +86,7 @@ export async function settings(ctx: Context, data: string, dir: string): Promise
     const selected = personal[role];
     if (selected) resolve(selected,catalog);
   }
-  return { roles: { ...personal, fallbackEnabled: project.fallbackEnabled === true }, checks: project.checks };
+  return { roles: { ...personal, fallbackEnabled: project.fallbackEnabled === true }, checks: project.checks, executionMode:executionMode(project.executionMode) };
 }
 
 export async function configure(ctx: Context, data: string, dir: string, signal: AbortSignal) {
@@ -110,8 +111,18 @@ export async function configure(ctx: Context, data: string, dir: string, signal:
     },
     async configure(previous, roles) {
       const checks = previous?.checks ?? {};
-      const fallbackEnabled = !!roles.fallback && await ui.confirm('Automatic fallback?', 'Allow one fallback implementation per task after two revisions?');
-      return { checks, fallbackEnabled };
+      const options=previous?.executionMode==='autonomous' ? ['Autonomous','Bounded'] : ['Bounded','Autonomous'];
+      const mode=await ui.select([
+        'Execution mode for this project',
+        'Bounded: initial attempt and two revisions, then one optional fallback.',
+        'Autonomous: continue while improving. After 3 stalled attempts, switch to an approved fallback or stop.',
+        'Stop after 3 stalled fallback attempts. More model calls may increase costs. Checks and review still apply.',
+      ].join('\n'),[...options,'Cancel'],{signal});
+      if (mode!=='Bounded' && mode!=='Autonomous') return null;
+      const fallbackEnabled = !!roles.fallback && await ui.confirm('Automatic fallback?', mode==='Autonomous'
+        ? 'Allow the fallback to revise while progressing after the worker stalls?'
+        : 'Allow one fallback implementation per task after two revisions?',{signal});
+      return { checks, fallbackEnabled, executionMode:mode==='Autonomous' ? 'autonomous' : 'bounded' };
     },
     consent: (model, notice) => ui.confirm(`Use ${label(model)}?`,notice,{ signal }),
     recommend: (model,prompt) => infer(ctx,model,prompt,signal,'models'),

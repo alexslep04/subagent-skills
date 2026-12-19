@@ -1,10 +1,10 @@
-import type { Roles } from './loop.ts';
+import type { ExecutionMode, Roles } from './loop.ts';
 import type { Binding } from './pi.ts';
 import type { RunContext } from './run.ts';
 
 export type Personal = Omit<Roles, 'fallbackEnabled'>;
-export type Project = { checks: RunContext['checks']; fallbackEnabled: boolean };
-export type Settings = { roles: Roles; checks: Project['checks'] };
+export type Project = { checks: RunContext['checks']; fallbackEnabled: boolean; executionMode?:ExecutionMode };
+export type Settings = { roles: Roles; checks: Project['checks']; executionMode?:ExecutionMode };
 // The Pi adapter supplies one binding per supported thinking setting, plus the default.
 export type Candidate = Binding & {
   name?: string;
@@ -70,7 +70,14 @@ function projectSettings(input: Project, roles: Personal): Project {
     if (!validCheck(name, spec)) throw Error(`Invalid check: ${name}`);
     return [name, { executable: spec.executable, argv: [...spec.argv] }];
   }));
-  return { checks, fallbackEnabled: input.fallbackEnabled === true };
+  return { checks, fallbackEnabled: input.fallbackEnabled === true,
+    ...(input.executionMode && {executionMode:executionMode(input.executionMode)}) };
+}
+
+export function executionMode(value:unknown):ExecutionMode {
+  if (value===undefined || value==='bounded') return 'bounded';
+  if (value==='autonomous') return value;
+  throw Error('Invalid execution mode; run /orchestrate setup');
 }
 
 const notice = 'Send model metadata and preferences to this model? Capability and cost estimates are uncertain; catalog pricing does not establish quota or availability.';
@@ -117,7 +124,7 @@ export async function setup(ctx: SetupContext): Promise<Settings | null> {
     configured ??= await ctx.configure(project, current);
     if (!configured) return null;
     const approved = projectSettings(configured, current);
-    const settings = { roles: { ...current, fallbackEnabled: approved.fallbackEnabled }, checks: approved.checks };
+    const settings = { roles: { ...current, fallbackEnabled: approved.fallbackEnabled }, checks: approved.checks, executionMode:approved.executionMode };
     const review = await ctx.review(settings, rationale);
     if (review.action === 'accept') {
       if (changed) await ctx.personal.save(current);

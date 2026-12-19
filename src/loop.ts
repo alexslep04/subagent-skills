@@ -33,6 +33,10 @@ export type Roles = {
   fallbackEnabled?: boolean;
 };
 
+export type ExecutionMode = 'bounded' | 'autonomous';
+type Progress = { passed:number; failed?:number; total?:number };
+type Autonomy = { stalls:number; fallback:boolean; best?:Progress };
+
 type Assignment = { key: AssignmentKey; model: Binding; instructions: string; feedback: string[] };
 type Local = { id: string; snapshot: string };
 export type Effect =
@@ -48,7 +52,7 @@ export type Outcome =
   | { kind: 'result'; result: Result; snapshot: string }
   | (Local & { kind: 'unavailable'; reason:string })
   | (Local & { kind: 'skipped' })
-  | (Local & { kind: 'checked'; passed: boolean; summary: string })
+  | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress })
   | (Local & { kind: 'saved'; commit: string })
   | { kind: 'error'; reason: string };
 
@@ -61,6 +65,7 @@ export type State = {
   snapshot: string;
   task?: Task;
   attempt: number;
+  autonomy?: Autonomy;
   feedback: string[];
   previousReview?: string[];
   evidence: string[];
@@ -79,20 +84,47 @@ function schedule(s: State): State {
   if (completed.size === tasks.length) return { ...s, task: undefined, phase: 'final-check' };
   const task = tasks.find(t => !completed.has(t.id) && t.dependsOn.every(id => completed.has(id)));
   if (!task) return block(s, 'No dependency-ready task');
-  return { ...s, task, phase: 'implement', attempt: 1, feedback: [], previousReview: undefined, evidence: [] };
+  return { ...s, task, phase: 'implement', attempt: 1, feedback: [], previousReview: undefined, evidence: [],
+    ...(s.autonomy && {autonomy:{stalls:0,fallback:false}}) };
 }
-export function initial(plan: Plan, roles: Roles): State {
+export function initial(plan: Plan, roles: Roles, mode:ExecutionMode='bounded'): State {
   return schedule({ plan, roles, history: [], sequence: 1, snapshot: plan.baseline,
+    ...(mode==='autonomous' && {autonomy:{stalls:0,fallback:false}}),
     attempt: 0, feedback: [], evidence: [], phase: 'implement' });
 }
 
 const workerAttempts = 3;
-export function attemptsExhausted(s:State) {
-  return s.attempt >= workerAttempts + (s.roles.fallbackEnabled && s.roles.fallback ? 1 : 0);
+export const stallLimit = 3;
+export function usingFallback(s:State) {
+  return s.autonomy?.fallback ?? (s.attempt > workerAttempts);
 }
-function revise(s: State, feedback: string[]): State {
-  if (attemptsExhausted(s)) {
-    return block({ ...s, feedback }, 'Implementation attempts exhausted');
+export function attemptsExhausted(s:State) {
+  return !s.autonomy && s.attempt >= workerAttempts + (s.roles.fallbackEnabled && s.roles.fallback ? 1 : 0);
+}
+
+// Compare against the task's best result, not the previous attempt. Oscillation,
+// file churn and reworded review feedback must not keep a task alive forever.
+function measure(current:Autonomy, result:Progress):Autonomy {
+  const best=current.best;
+  const sameStage=best && result.passed===best.passed;
+  const improved=best && (result.passed>best.passed || (sameStage &&
+    result.failed!==undefined && best.failed!==undefined && result.failed<best.failed &&
+    result.total!==undefined && best.total!==undefined && result.total>=best.total));
+  const baseline=!best || (sameStage && best.failed===undefined && result.failed!==undefined);
+  return {...current,stalls:improved ? 0 : current.stalls+1,best:improved || baseline ? result : best};
+}
+
+export function revise(s: State, feedback: string[], progress:Progress={passed:0}): State {
+  if (attemptsExhausted(s)) return block({ ...s, feedback }, 'Implementation attempts exhausted');
+  if (s.autonomy) {
+    let autonomy=measure(s.autonomy,progress);
+    if (autonomy.stalls>=stallLimit) {
+      if (autonomy.fallback || !s.roles.fallbackEnabled || !s.roles.fallback) {
+        return block({...s,autonomy,feedback},'Autonomous execution stalled; inspect before continuing');
+      }
+      autonomy={...autonomy,fallback:true,stalls:0};
+    }
+    s={...s,autonomy};
   }
   return { ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };
 }
@@ -116,7 +148,7 @@ export function next(s: State): Effect {
   const taskId = task.id;
   switch (kind) {
     case 'implement': {
-      const fallback = s.attempt > workerAttempts;
+      const fallback = usingFallback(s);
       const model = fallback ? roles.fallbackEnabled && roles.fallback : roles.worker;
       if (!model) return { kind: 'blocked', reason: 'Fallback not authorized' };
       return { kind, taskId, model, role: fallback ? 'fallback' : 'worker',
@@ -151,7 +183,7 @@ export function apply(state: State, outcome: Outcome): State {
     }
     if (result.decision !== 'changes_requested') return block(s, 'Invalid review verdict');
     if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
-    return revise({ ...s, previousReview: result.feedback }, result.feedback);
+    return revise({ ...s, previousReview: result.feedback }, result.feedback, {passed:s.task!.checks.length});
   }
   if (outcome.kind === 'unavailable' && (effect.kind === 'check' || effect.kind === 'final-check') &&
       effect.id === outcome.id && effect.checks.length) return block(s,outcome.reason);
@@ -163,7 +195,7 @@ export function apply(state: State, outcome: Outcome): State {
       if (outcome.kind === 'checked' && !outcome.passed) return block(s, summary);
       return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [summary] };
     }
-    if (outcome.kind === 'checked' && !outcome.passed) return revise(s, [summary]);
+    if (outcome.kind === 'checked' && !outcome.passed) return revise(s, [summary], outcome.progress);
     return { ...s, phase: 'review', evidence: [...s.evidence, summary] };
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {
