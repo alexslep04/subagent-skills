@@ -117,6 +117,41 @@ test('setup persists autonomous mode only in the project and previews it at laun
   assert.doesNotMatch(p.notes.at(-1)!,/revision/);
 });
 
+test('resume explicitly authorizes an autonomous revision after exhausted review, only for that run',{timeout:45000},async t=>{
+  const f=await fixture(t);
+  let edits=0;
+  const agent:RunContext['agent']=async job=>{
+    if(job.key.stage==='implement'){
+      await writeFile(join(job.cwd,'one.txt'),'revision '+(++edits));
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    return edits===4 ? {key:job.key,decision:'approved'} :
+      {key:job.key,decision:'changes_requested',feedback:['fix it']};
+  };
+  const p=f.session(agent);
+  await p.command('setup');
+  await p.command('start '+f.source);
+  for(let i=0;i<300 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,70));
+  assert.equal(edits,3);
+  const prior=await f.store.read();
+  assert.equal(prior?.state.reason,'Implementation attempts exhausted');
+  const next=f.session(agent);
+  let options:string[]=[];
+  next.ctx.ui.select=async (_title,choices)=>{options=choices;return 'Cancel';};
+  await next.command('resume');
+  for(let i=0;i<80 && !next.notes.length;i++) await new Promise(r=>setTimeout(r,60));
+  assert.ok(options.includes('Continue in autonomous mode'));
+  assert.ok(!options.includes('Retry verification only'));
+  assert.deepEqual(await f.store.read(),prior);
+  next.ctx.ui.select=async()=> 'Continue in autonomous mode';
+  await next.command('resume');
+  for(let i=0;i<160 && !next.notes.some(n=>n.startsWith('complete'));i++) await new Promise(r=>setTimeout(r,70));
+  assert.equal(edits,4);
+  assert.equal((await f.store.read())?.phase,'complete');
+  assert.ok((await f.store.read())?.state.autonomy);
+  assert.equal(JSON.parse(await readFile(join(f.store.dir,'settings.json'),'utf8')).executionMode,'bounded');
+});
+
 test('missing final tooling warns on validation and blocks start without creating a run', async t=>{
   const f=await fixture(t);
   const p=f.session();

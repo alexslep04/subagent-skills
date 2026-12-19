@@ -191,6 +191,64 @@ test('confirmed check-only recovery for exhausted fallback keeps the limit and r
   assert.equal(await git(ws.path,'show','HEAD:B.txt'),'fallback edit');
 });
 
+test('exhausted run can explicitly switch to autonomous fallback after rechecking unchanged work',async t=>{
+  const {ctx,state,ws,store}=await setup(t);
+  const backup={...model,id:'backup'};
+  state.roles={...state.roles,fallback:backup,fallbackEnabled:true};
+  state.attempt=4;
+  const events:string[]=[];
+  ctx.agent=async job=>{
+    events.push(job.key.stage+':'+job.model.id);
+    if(job.key.stage!=='implement') return {key:job.key,decision:'approved'};
+    await writeFile(join(ws.path,'B.txt'),'edit '+events.length);
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async()=>{
+    events.push('check');
+    return {state:'exited',code:events.length<5 ? 1:0,signal:null};
+  };
+  const first=await drive(ctx,fresh());
+  assert.equal(first.reason,'Implementation attempts exhausted');
+  const record=(await store.read())!;
+  const retry={...ctx,start:undefined,resume:{...resume,confirm:async()=> 'autonomous' as const}};
+  await writeFile(join(ws.path,'B.txt'),'manual');
+  await assert.rejects(drive(retry,fresh()),/changed/i);
+  await writeFile(join(ws.path,'B.txt'),'edit 1');
+  await drive({...retry,resume:{...resume,confirm:async p=>{
+    assert.equal(p.modeChoice,'optional');
+    return false;
+  }}},fresh());
+  assert.deepEqual(await store.read(),record);
+  const done=await drive(retry,fresh());
+  assert.equal(done.phase,'complete');
+  assert.ok(done.autonomy);
+  assert.deepEqual(events,['implement:backup','check','check','implement:backup','check','review:agent','check','final:agent']);
+});
+
+test('autonomous interruption consumes a stall and an exhausted review requires explicit opt-in',async t=>{
+  const {state,ws}=await setup(t);
+  await writeFile(join(ws.path,'B.txt'),'current');
+  const snapshot=await inspect(ws,ws.baseline);
+  const saved:RecordV1={version:1,ws,head:ws.baseline,phase:'paused',touched:{},reservations:['demo:1'],
+    intent:{id:'demo:1',kind:'implement',tree:snapshot.tree,head:ws.baseline},
+    state:{...state,roles:{...state.roles,fallback:model,fallbackEnabled:true},snapshot:snapshot.tree,
+      attempt:8,autonomy:{stalls:2,fallback:false}}};
+  const actual:Observed={...resume,process:'clear',snapshot};
+  const proposal=reconcile(saved,actual);
+  assert.ok('proposed' in proposal);
+  assert.equal(proposal.proposed.autonomy?.fallback,true);
+  assert.equal(proposal.proposed.autonomy?.stalls,0);
+  const exhausted:RecordV1={...saved,intent:undefined,phase:'blocked',lastResult:'changes_requested',
+    state:{...state,snapshot:snapshot.tree,phase:'blocked',attempt:3,sequence:2,
+      feedback:['fix the issue'],reason:'Implementation attempts exhausted'}};
+  const change=reconcile(exhausted,actual);
+  assert.equal(change.modeChoice,'required');
+  assert.ok('proposed' in change);
+  assert.equal(change.proposed.phase,'implement');
+  assert.deepEqual(change.proposed.feedback,['fix the issue']);
+  assert.equal(reconcile({...exhausted,lastResult:'blocked'},actual).kind,'blocked');
+});
+
 test('tool restoration can retry task and final verification without another worker',async t=>{
   const {ctx,ws,store}=await setup(t);
   const launches:string[]=[];

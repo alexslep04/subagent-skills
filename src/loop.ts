@@ -35,7 +35,7 @@ export type Roles = {
 
 export type ExecutionMode = 'bounded' | 'autonomous';
 type Progress = { passed:number; failed?:number; total?:number };
-type Autonomy = { stalls:number; fallback:boolean; best?:Progress };
+type Autonomy = { stalls:number; fallback:boolean; best?:Progress; rechecking?:boolean };
 
 type Assignment = { key: AssignmentKey; model: Binding; instructions: string; feedback: string[] };
 type Local = { id: string; snapshot: string };
@@ -93,6 +93,7 @@ export function initial(plan: Plan, roles: Roles, mode:ExecutionMode='bounded'):
     attempt: 0, feedback: [], evidence: [], phase: 'implement' });
 }
 
+export const stalledReason = 'Autonomous execution stalled; inspect before continuing';
 const workerAttempts = 3;
 export const stallLimit = 3;
 export function usingFallback(s:State) {
@@ -111,7 +112,8 @@ function measure(current:Autonomy, result:Progress):Autonomy {
     result.failed!==undefined && best.failed!==undefined && result.failed<best.failed &&
     result.total!==undefined && best.total!==undefined && result.total>=best.total));
   const baseline=!best || (sameStage && best.failed===undefined && result.failed!==undefined);
-  return {...current,stalls:improved ? 0 : current.stalls+1,best:improved || baseline ? result : best};
+  return {fallback:current.fallback,stalls:improved || current.rechecking ? 0 : current.stalls+1,
+    best:improved || baseline ? result : best};
 }
 
 export function revise(s: State, feedback: string[], progress:Progress={passed:0}): State {
@@ -120,7 +122,7 @@ export function revise(s: State, feedback: string[], progress:Progress={passed:0
     let autonomy=measure(s.autonomy,progress);
     if (autonomy.stalls>=stallLimit) {
       if (autonomy.fallback || !s.roles.fallbackEnabled || !s.roles.fallback) {
-        return block({...s,autonomy,feedback},'Autonomous execution stalled; inspect before continuing');
+        return block({...s,autonomy,feedback},stalledReason);
       }
       autonomy={...autonomy,fallback:true,stalls:0};
     }

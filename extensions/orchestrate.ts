@@ -64,14 +64,26 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
         const summary = resumeSummary(prior,proposal);
+        const selection = proposal.modeChoice ? 'Retry verification only' : 'Resume';
+        const autonomous = 'Continue in autonomous mode';
+        const options = proposal.modeChoice==='required' ? [] : [selection];
+        if (proposal.modeChoice) options.push(autonomous);
+        options.push('View details','Cancel');
         while (!signal.aborted) {
-          const choice = await ui.select(summary,['Resume','View details','Cancel'],{signal});
+          const choice = await ui.select(summary,options,{signal});
           if (choice !== 'View details') {
-            if (choice !== 'Resume' || signal.aborted) return false;
+            if (!choice || !options.includes(choice) || choice==='Cancel' || signal.aborted) return false;
+            if (choice===autonomous && !await ui.confirm('Enable autonomous mode for this run?', [
+              'Allow further implementation and review while checks improve. This may increase model costs.',
+              'After 3 stalled attempts, use an approved fallback if still available, otherwise stop.',
+              'Checks, independent review and scope restrictions remain mandatory. Project defaults will not change.',
+            ].join('\n'),{signal})) return false;
+            if (signal.aborted) return false;
             if (await fingerprint(cached.path) !== plan.sourceFingerprint) throw Error('Plan changed during resume');
-            return true;
+            return choice===autonomous ? 'autonomous' : true;
           }
-          const details = [status(prior,true),proposal.reason,...resumeImpact(proposal),settingsSummary(config)];
+          const details = [status(prior,true),proposal.reason,...resumeImpact(proposal),
+            settingsSummary({...config,executionMode:prior.state.autonomy?'autonomous':'bounded'})];
           if (proposal.diff) details.push('Diff preview (up to 2,000 characters):',...proposal.diff.split('\n').map(clean));
           if (await ui.select(details.join('\n'),['Back','Cancel'],{signal}) !== 'Back') return false;
         }

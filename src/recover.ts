@@ -1,11 +1,11 @@
 import { inScope, type Snapshot } from './git.ts';
-import { apply, attemptsExhausted, next, type Plan, type State } from './loop.ts';
+import { apply, attemptsExhausted, next, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
 export type Observed = Inputs & { snapshot: Snapshot; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
-export type Recovery = { affected?: Impact; changed?: string[]; invalidated?: string[] } & (
+export type Recovery = { modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
   | { kind: 'continue' | 'inspect'; reason: string; proposed: State });
 
@@ -37,6 +37,18 @@ export function retryableCheck(record:RecordV1) {
   if (state.history.length===state.plan.tasks.length && state.plan.finalChecks.length) return 'final-check';
 }
 
+// A rejected review can only resume as a new implementation, never as a
+// check-only retry. Only offer escalation for a genuine exhausted decision.
+export function continuationChoice(record:RecordV1) {
+  const {state,lastResult}=record;
+  if (!state.task || record.phase!=='blocked' || state.phase!=='blocked' || record.intent ||
+      record.child || record.cleanupUnverified || record.recovered || record.unapprovedPaths?.length) return;
+  const stalled=state.autonomy && state.autonomy.stalls>=stallLimit && state.reason===stalledReason;
+  if (!stalled && !(attemptsExhausted(state) && state.reason==='Implementation attempts exhausted')) return;
+  if (lastResult==='checked' && state.task.checks.length) return stalled ? 'required' : 'optional';
+  if (lastResult==='changes_requested' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) return 'required';
+}
+
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
 export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const { state, intent } = record;
@@ -51,7 +63,8 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
       JSON.stringify(actual.instructions) !== JSON.stringify(state.plan.instructions)) {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
   }
-  const retry=retryableCheck(record);
+  const modeChoice=continuationChoice(record);
+  const retry=retryableCheck(record) ?? (modeChoice && (record.lastResult==='checked' ? 'check' : 'implement'));
   if (retry) {
     if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length) {
       return {kind:'blocked',reason:'Workspace changed since the failed check. Restore the unchanged snapshot before retrying.'};
@@ -59,7 +72,9 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     if (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
       return {kind:'blocked',reason:'Cannot retry checks outside the approved task scope'};
     }
-    return {kind:'inspect',reason:'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted. Required review still applies.',
+    const reason=retry==='implement' ? 'Revise the unchanged work using the outstanding review feedback?' :
+      'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted by verification alone. Required review still applies.';
+    return {kind:'inspect',reason,modeChoice,
       proposed:{...state,phase:retry,sequence:state.sequence+1,reason:undefined,evidence:[]}};
   }
   const effect = next(state);
@@ -129,12 +144,9 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     return { ...details, kind: 'inspect', reason, proposed };
   }
   if (intent && 'key' in effect) {
-    if (effect.kind === 'implement' && (effect.role === 'fallback' ||
-        (state.attempt >= 3 && !(state.roles.fallbackEnabled && state.roles.fallback)))) {
-      return { kind: 'blocked', reason: 'Interrupted attempt exhausted the authorized limit' };
-    }
-    const proposed = { ...state, sequence: state.sequence + 1,
-      attempt: state.attempt + (effect.kind === 'implement' ? 1 : 0) };
+    const consumed = { ...state, sequence: state.sequence + 1 };
+    const proposed = effect.kind==='implement' ? revise(consumed,state.feedback) : consumed;
+    if (proposed.phase==='blocked') return {kind:'blocked',reason:'Interrupted attempt exhausted the authorized limit'};
     return { kind: 'inspect', reason: 'Interrupted assignment consumed; launch a fresh attempt?', proposed };
   }
   return { kind: intent ? 'inspect' : 'continue', reason: intent ? `Retry interrupted ${effect.kind}?` : 'Resume verified state?', proposed: state };

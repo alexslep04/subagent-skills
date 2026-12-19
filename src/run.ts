@@ -1,7 +1,7 @@
 import { checkPath, readyCheck, testCounts, toolchainIssue } from './checks.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
-import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
+import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Job } from './pi.ts';
 import { SessionError } from './protocol.ts';
 import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
@@ -12,7 +12,7 @@ export type RunContext = {
   store: Store;
   start?: { ws: Workspace | (() => Promise<Workspace>); state: State };
   onActivity?: () => void;
-  resume?: Inputs & { confirm: (proposal: Recovery & { diff?: string }) => Promise<boolean> };
+  resume?: Inputs & { confirm: (proposal: Recovery & { diff?: string }) => Promise<boolean | 'autonomous'> };
   resources: Pick<Job, 'entrypoint' | 'extensions' | 'skills' | 'workerTools'>;
   checks: Record<string, Pick<ProcessSpec, 'executable' | 'argv'>>;
   agent?: typeof launch;
@@ -118,10 +118,18 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
   const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
   if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
-  if (!await ctx.resume.confirm({ ...proposal, diff: snapshot.diff.slice(0,2000) })) return null;
-  const touched = proposal.proposed.history.length > prior.state.history.length && prior.state.task
+  const choice=await ctx.resume.confirm({ ...proposal, diff: snapshot.diff.slice(0,2000) });
+  if (!choice || (proposal.modeChoice==='required' && choice!=='autonomous')) return null;
+  const state=proposal.proposed;
+  if (choice==='autonomous') {
+    if (!proposal.modeChoice) throw Error('Mode change not available for this recovery');
+    state.autonomy={stalls:0,fallback:usingFallback(prior.state),best:prior.state.autonomy?.best,
+      rechecking:state.phase==='check'};
+    if (state.phase==='implement') state.attempt++;
+  }
+  const touched = state.history.length > prior.state.history.length && prior.state.task
     ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
-  return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head, touched,
+  return { ...prior, state, phase: 'ready', head: snapshot.head, touched,
     intent: undefined, child: undefined, reason: undefined, retryReview: undefined, unapprovedPaths: undefined };
 }
 
