@@ -64,6 +64,18 @@ test('Xcode readiness resolves only a validated simulator ID in one destination 
   assert.equal(check.argv.at(-1),'platform=iOS Simulator,id=$SIMULATOR_UDID');
 });
 
+test('toolchain errors are specific to the executable, not generic compiler or test failures', async()=>{
+  const {toolchainIssue}=await import('../src/checks.ts');
+  const missing="<unknown>:0: error: unable to load standard library for target 'x86_64-unknown-windows-msvc'";
+  assert.match(toolchainIssue('C:\\Tools\\swift.exe',missing)!,/SDKROOT.*PATH/);
+  assert.match(toolchainIssue('swift','Missing or empty JSON output from manifest compilation for golfcore')!,/Swift/);
+  assert.match(toolchainIssue('/usr/bin/xcodebuild','xcrun: error: invalid active developer path')!,/Xcode/);
+  for (const message of ['error: Invalid manifest','XCTAssertEqual failed','error: no such module MyLibrary','error: fatalError']) {
+    assert.equal(toolchainIssue('swift',message),undefined);
+  }
+  assert.equal(toolchainIssue('not-swift',missing),undefined);
+});
+
 test('sample plan discovers unit without parsing shell text or overriding manual checks',async t=>{
   const f=await repo(); t.after(f.cleanup);
   const source='Run the approved `unit` check (`node --test`).';

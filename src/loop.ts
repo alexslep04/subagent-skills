@@ -46,6 +46,7 @@ export type Effect =
   | { kind: 'complete' };
 export type Outcome =
   | { kind: 'result'; result: Result; snapshot: string }
+  | (Local & { kind: 'unavailable'; reason:string })
   | (Local & { kind: 'skipped' })
   | (Local & { kind: 'checked'; passed: boolean; summary: string })
   | (Local & { kind: 'saved'; commit: string })
@@ -150,6 +151,8 @@ export function apply(state: State, outcome: Outcome): State {
     if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
     return revise({ ...s, previousReview: result.feedback }, result.feedback);
   }
+  if (outcome.kind === 'unavailable' && (effect.kind === 'check' || effect.kind === 'final-check') &&
+      effect.id === outcome.id && effect.checks.length) return block(s,outcome.reason);
   if ((outcome.kind === 'checked' || outcome.kind === 'skipped') &&
       (effect.kind === 'check' || effect.kind === 'final-check') && outcome.id === effect.id) {
     if ((outcome.kind === 'skipped') !== !effect.checks.length) return block(s,'Check outcome does not match required checks');

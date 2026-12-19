@@ -77,6 +77,32 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
   }
 });
 
+test('broken Swift SDK stops before spending a revision and never stores raw diagnostics',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  let workers=0;
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  ctx.agent=async job=>{
+    workers++;
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async (_spec,_signal,hooks)=>{
+    hooks.onStderr?.(Buffer.from('PRIVATE_TOOL_OUTPUT\\file\n<unknown>:0: error: unable to load sta'));
+    hooks.onStdout?.(Buffer.from('progress'));
+    hooks.onStderr?.(Buffer.from("ndard library for target 'x86_64-unknown-windows-msvc'\n"));
+    hooks.onStderr?.(Buffer.alloc(100000,65));
+    return {state:'exited',code:1,signal:null};
+  };
+  const stopped=await drive(ctx,fresh());
+  assert.equal(workers,1);
+  assert.equal(stopped.phase,'blocked');
+  assert.equal(stopped.attempt,1);
+  assert.match(stopped.reason!,/unit.*SDKROOT.*PATH/);
+  const record=(await store.read())!;
+  assert.equal(record.lastResult,'unavailable');
+  assert.doesNotMatch(JSON.stringify(record),/PRIVATE_TOOL_OUTPUT|unit passed/);
+});
+
 test('old scope block with verified Swift output rechecks unchanged work without resetting attempts',async t=>{
   const {ws,state}=await setup(t);
   const reason='Worker changed unapproved paths';

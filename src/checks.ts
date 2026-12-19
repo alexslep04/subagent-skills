@@ -30,6 +30,18 @@ function installed(executable: string) {
   });
 }
 
+// Only recognize tool startup diagnostics. Compiler errors, assertions and
+// unknown nonzero exits remain implementation failures. Never return log text.
+export function toolchainIssue(executable:string, output:string):string | undefined {
+  const tool = executable.split(/[\\/]/).at(-1)!.toLowerCase().replace(/\.exe$/,'');
+  if (tool==='swift' && /error: unable to load standard library for target|Missing or empty JSON output from manifest compilation|error while loading shared libraries: libswift/i.test(output)) {
+    return 'Swift toolchain unavailable. Check SDKROOT and PATH, then restart Pi from a fresh terminal.';
+  }
+  if (tool==='xcodebuild' && /invalid active developer path|requires Xcode, but active developer directory|SDK "iphonesimulator" cannot be located/i.test(output)) {
+    return 'Xcode toolchain unavailable. Check the active developer directory and simulator SDK.';
+  }
+}
+
 const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
 type Host = { platform: string; simulator?: string; installed: typeof installed };
 export function readyCheck({executable,argv}: Check, host: Host = {

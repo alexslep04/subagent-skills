@@ -1,4 +1,4 @@
-import { checkPath, readyCheck } from './checks.ts';
+import { checkPath, readyCheck, toolchainIssue } from './checks.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, type Effect, type Outcome, type State } from './loop.ts';
@@ -38,11 +38,29 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       if (!Object.hasOwn(ctx.checks, name) || !check) return { kind: 'error', reason: 'Unapproved check' };
       if (!await checkPath(cwd,check)) return {kind:'error',reason:name+': unsafe package or project path'};
       const {argv,blocker} = readyCheck(check);
-      if (blocker) return {kind:'error',reason:name+': '+blocker};
-      const exit = await (ctx.command ?? runProcess)({ executable:check.executable, argv, cwd }, signal, hooks);
+      const unavailable = (reason:string):Outcome => ({
+        kind:'unavailable',id:action.id,snapshot:before.tree,reason:name+': '+reason,
+      });
+      if (blocker) return unavailable(blocker);
+      let issue:string | undefined;
+      // Keep a small overlap per stream for messages split across pipe reads.
+      function watch(activity?: (chunk:Buffer)=>void) {
+        let tail='';
+        return (chunk:Buffer)=>{
+          activity?.(chunk);
+          if (issue) return;
+          const text=tail+chunk.toString('utf8');
+          issue=toolchainIssue(check!.executable,text);
+          tail=text.slice(-160);
+        };
+      }
+      const exit = await (ctx.command ?? runProcess)({ executable:check.executable, argv, cwd }, signal, {
+        ...hooks, onStdout:watch(hooks.onStdout), onStderr:watch(hooks.onStderr),
+      });
       if (exit.state === 'recovery-required') throw Error('recovery-required');
       signal.throwIfAborted();
       if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };
+      if (exit.code !== 0 && issue) return unavailable(issue);
       if (exit.code !== 0) return { kind: 'checked', id: action.id, snapshot: before.tree,
         passed: false, summary: `${name} failed (exit ${exit.code}); reproduce with the approved check` };
       evidence.push(`${name} passed`);
