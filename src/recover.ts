@@ -1,11 +1,12 @@
 import { inScope, type Snapshot } from './git.ts';
 import { apply, attemptsExhausted, next, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
+import { legacyBlocker } from './protocol.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
 export type Observed = Inputs & { snapshot: Snapshot; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
-export type Recovery = { modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
+export type Recovery = { workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
   | { kind: 'continue' | 'inspect'; reason: string; proposed: State });
 
@@ -25,8 +26,20 @@ export function affected(plan: Plan, paths: string[], touched: RecordV1['touched
   return plan.tasks.filter(task => impacted.has(task.id)).map(task => task.id);
 }
 
-// Older exhausted runs have no toolchain classification. Only a failed check
-// (never a review verdict or worker blocker) can authorize re-verification.
+// A worker handoff needs a separate human decision. Never infer it from
+// arbitrary model text. Older controllers emitted one exact fixed reason.
+export function workerHandoff(record:RecordV1) {
+  const {state,lastResult}=record;
+  if (record.phase!=='blocked' || state.phase!=='blocked' || !state.task?.checks.length ||
+      record.child || record.intent || record.cleanupUnverified || record.recovered ||
+      record.unapprovedPaths?.length || record.reason!==state.reason) return false;
+  if (lastResult==='blocked') return (state.workerStop || state.reason===legacyBlocker) &&
+    record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`);
+  return !!state.workerStop && (lastResult==='unavailable' ||
+    (lastResult==='checked' && state.reason==='Verification failed after worker blocker'));
+}
+
+// Older exhausted runs have no toolchain classification.
 export function retryableCheck(record:RecordV1) {
   const {state,lastResult}=record;
   if (record.phase!=='blocked' || state.phase!=='blocked' || record.child || record.intent ||
@@ -64,13 +77,20 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
   }
   const modeChoice=continuationChoice(record);
-  const retry=retryableCheck(record) ?? (modeChoice && (record.lastResult==='checked' ? 'check' : 'implement'));
+  const handoff=workerHandoff(record);
+  const retry=handoff ? 'check' : retryableCheck(record) ?? (modeChoice && (record.lastResult==='checked' ? 'check' : 'implement'));
   if (retry) {
     if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length) {
       return {kind:'blocked',reason:'Workspace changed since the failed check. Restore the unchanged snapshot before retrying.'};
     }
     if (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
       return {kind:'blocked',reason:'Cannot retry checks outside the approved task scope'};
+    }
+    if (handoff) {
+      const detail=state.reason===legacyBlocker ? 'Older worker blocker: original reason unavailable.' : state.reason;
+      return {kind:'inspect',workerHandoff:true,reason:detail+' Inspect the workspace before retrying.',
+        invalidated:['checks','review'],proposed:{...state,workerStop:true,phase:'check',
+          sequence:state.sequence+1,reason:undefined,evidence:[]}};
     }
     const reason=retry==='implement' ? 'Revise the unchanged work using the outstanding review feedback?' :
       'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted by verification alone. Required review still applies.';

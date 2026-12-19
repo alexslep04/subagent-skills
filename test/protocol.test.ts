@@ -63,6 +63,24 @@ test('worker blocker signal survives later text and never forwards raw tool argu
   const result=await parse(call('report_blocker',{reason:'SECRET'})+line({type:'turn_start'})+reply('Finished'),worker);
   assert.equal(result.decision,'blocked'); assert.doesNotMatch(JSON.stringify(result),/SECRET/);
 });
+test('only a successful matched worker blocker supplies a short redacted explanation',async()=>{
+  const args={reason:'Device confirmation needed. token=TOP_SECRET\nPRIVATE_LOG'};
+  const ok=await parse(call('report_blocker',args)+reply('PRIVATE_RESPONSE'),worker);
+  assert.equal(ok.decision,'blocked');
+  assert.match(ok.reason,/Device confirmation needed/);
+  assert.doesNotMatch(JSON.stringify(ok),/TOP_SECRET|PRIVATE/);
+  for(const reason of ['Needs access: sk-9876abcd','Needs access: ghp_12345678','Needs access: Bearer abcd1234']){
+    const result=await parse(call('report_blocker',{reason})+reply(),worker);
+    assert.doesNotMatch(JSON.stringify(result),/9876abcd|12345678|abcd1234/);
+  }
+  for(const body of [call('report_blocker',args,true),call('report_blocker',args,false,'wrong'),
+    call('report_blocker',{...args,extra:'PRIVATE'}),call('report_blocker',args)+call('report_blocker',args)]){
+    const bad=await parse(body+reply(),worker);
+    assert.equal(bad.decision,'blocked');
+    assert.doesNotMatch(bad.reason,/Device confirmation|TOP_SECRET|PRIVATE/);
+  }
+});
+
 test('worker must still settle successfully under the selected model',async()=>{
   for (const stop of ['length','error','aborted','toolUse']) await assert.rejects(parse(reply('done',stop),worker));
   await assert.rejects(readResult(bytes(start+reply()+end),worker));

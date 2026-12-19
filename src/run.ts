@@ -1,3 +1,4 @@
+import { diagnosticReader } from './diagnostics.ts';
 import { checkPath, readyCheck, testCounts, toolchainIssue } from './checks.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
@@ -44,17 +45,20 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       if (blocker) return unavailable(blocker);
       const {executable}=check;
       let issue:string | undefined;
-      // Only autonomous runs need test summaries. Never persist raw output.
+      let diagnostic:string | undefined;
+      const readers={stdout:diagnosticReader(),stderr:diagnosticReader()};
       const tails={stdout:'',stderr:''};
       function watch(stream:keyof typeof tails, activity?: (chunk:Buffer)=>void) {
         let tail='';
         return (chunk:Buffer)=>{
           activity?.(chunk);
           if (issue) return;
-          const text=tail+chunk.toString('utf8');
+          const part=chunk.toString('utf8');
+          diagnostic ??= readers[stream](part);
+          const text=tail+part;
           issue=toolchainIssue(executable,text);
           tail=text.slice(-160);
-          if (state.autonomy) tails[stream]=(tails[stream]+chunk.toString('utf8')).slice(-8192);
+          tails[stream]=(tails[stream]+part).slice(-8192);
         };
       }
       let exit;
@@ -72,13 +76,15 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       if (exit.state === 'recovery-required') throw Error('recovery-required');
       signal.throwIfAborted();
       if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };
-      if (exit.code !== 0 && issue) return unavailable(issue);
       if (exit.code !== 0) {
-        const counts=state.autonomy && (testCounts(tails.stdout) ?? testCounts(tails.stderr));
+        issue ??= toolchainIssue(executable,'',exit.code);
+        if (issue) return unavailable(issue);
+        diagnostic ??= readers.stderr('',true) ?? readers.stdout('',true);
+        const counts=testCounts(tails.stdout) ?? testCounts(tails.stderr);
         const detail=counts ? `; ${counts.failed}/${counts.total} tests failed` : '';
         return { kind: 'checked', id: action.id, snapshot: before.tree, passed:false,
           progress:{passed:evidence.length,...counts},
-          summary:`${name} failed (exit ${exit.code})${detail}; reproduce with the approved check` };
+          summary:`${name} failed (exit ${exit.code})${detail}; ${diagnostic || 'reproduce with the approved check'}` };
       }
       evidence.push(`${name} passed`);
     }

@@ -117,6 +117,33 @@ test('setup persists autonomous mode only in the project and previews it at laun
   assert.doesNotMatch(p.notes.at(-1)!,/revision/);
 });
 
+test('worker handoff requires separate confirmation, never offers an automatic revision',async t=>{
+  const f=await fixture(t);
+  const p=f.session(async job=>{
+    await writeFile(join(job.cwd,'one.txt'),'candidate');
+    return {key:job.key,decision:'blocked',workerStop:true,reason:'Worker reported a blocker: device required'};
+  });
+  await p.command('setup');
+  await writeFile(join(f.store.dir,'settings.json'),JSON.stringify({checks:{unit:{executable:process.execPath,argv:['--version']}}}));
+  await writeFile(f.source,JSON.stringify({...draft,tasks:[{...draft.tasks[0],checks:['unit']}]}));
+  await p.command('start '+f.source);
+  for(let i=0;i<160 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,60));
+  const prior=await f.store.read();
+  const next=f.session();
+  let dialog='';
+  next.ctx.ui.select=async(title,options)=>{
+    dialog=title+' '+options.join(' ');
+    return 'Retry verification only';
+  };
+  next.ctx.ui.confirm=async(title,body)=>{dialog+=' '+title+' '+body;return false;};
+  await next.command('resume');
+  for(let i=0;i<100 && !next.notes.length;i++) await new Promise(r=>setTimeout(r,60));
+  assert.match(dialog,/device required/);
+  assert.match(dialog,/resolved/i);
+  assert.doesNotMatch(dialog,/Continue in autonomous mode/);
+  assert.deepEqual(await f.store.read(),prior);
+});
+
 test('resume explicitly authorizes an autonomous revision after exhausted review, only for that run',{timeout:45000},async t=>{
   const f=await fixture(t);
   let edits=0;

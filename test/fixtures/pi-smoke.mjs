@@ -59,7 +59,7 @@ const server = createServer(async (req,res) => {
       assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','report_blocker'].includes(t.function.name)));
     }
     const result = worker ? 'I wrote demo.txt. Ready for review.' : 'The change meets the requirements.';
-    const fn = !worker ? {name:'approve_task',arguments:'{}'} : exerciseBlocker ? {name:'report_blocker',arguments:'{}'} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
+    const fn = !worker ? {name:'approve_task',arguments:'{}'} : exerciseBlocker ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device confirmation needed'})} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
     const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_worker',type:'function',function:fn}]} : {role:'assistant',content:result};
     respond(res,delta,tool);
   } catch (e) { failure=e; res.writeHead(400); res.end(); }
@@ -156,7 +156,7 @@ try {
   stages.length = 0;
   await command('blocker',`start ${source}`);
   await until(()=>notes.some(n=>n.startsWith('blocked')));
-  assert.match(notes.at(-1),/Worker reported a blocker/);
+  assert.match(notes.at(-1),/Worker reported a blocker: Device confirmation needed/);
   assert.deepEqual(stages,['implement']);
   console.log(`PASS: ${requests + submissions.length} scripted HTTP requests, submissions: ${submissions.join(', ') || 'manual'}, original unchanged, ${branch}`);
 } finally {

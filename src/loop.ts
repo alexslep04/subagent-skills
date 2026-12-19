@@ -68,6 +68,7 @@ export type State = {
   autonomy?: Autonomy;
   feedback: string[];
   previousReview?: string[];
+  workerStop?: true;
   evidence: string[];
   phase: Effect['kind'];
   reason?: string;
@@ -175,7 +176,12 @@ export function apply(state: State, outcome: Outcome): State {
   if (outcome.kind === 'result' && 'key' in effect) {
     const result = outcome.result;
     if (!matchesKey(result.key, effect.key)) return block(s, 'Stale assignment');
-    if (result.decision === 'blocked') return block(s, result.reason);
+    if (result.decision === 'blocked') {
+      if (effect.kind==='implement' && result.workerStop) {
+        return block({...s,workerStop:true,snapshot:outcome.snapshot},result.reason);
+      }
+      return block(s, result.reason);
+    }
     if (effect.kind === 'implement') {
       if (result.decision !== 'done') return block(s, 'Invalid worker verdict');
       return { ...s, phase: 'check', snapshot: outcome.snapshot, evidence: result.evidence };
@@ -197,7 +203,11 @@ export function apply(state: State, outcome: Outcome): State {
       if (outcome.kind === 'checked' && !outcome.passed) return block(s, summary);
       return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [summary] };
     }
-    if (outcome.kind === 'checked' && !outcome.passed) return revise(s, [summary], outcome.progress);
+    if (outcome.kind === 'checked' && !outcome.passed) {
+      if (s.workerStop) return block({...s,feedback:[summary]},'Verification failed after worker blocker');
+      return revise(s, [summary], outcome.progress);
+    }
+    delete s.workerStop;
     return { ...s, phase: 'review', evidence: [...s.evidence, summary] };
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {

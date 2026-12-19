@@ -111,6 +111,29 @@ test('a missing relative executable fails at spawn without spending revisions or
   assert.match(result.reason!,/unit.*executable/i);
 });
 
+test('a split compiler diagnostic reaches the next worker and blocked status without raw output',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  state.attempt=2;
+  const prompts:string[]=[];
+  ctx.agent=async job=>{
+    prompts.push(job.prompt);
+    await writeFile(join(ws.path,'B.txt'),'changes');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async(_spec,_signal,hooks)=>{
+    hooks.onStderr?.(Buffer.from('PRIVATE_LOG\n/tmp/private/Core.swift:32:9: err'));
+    hooks.onStderr?.(Buffer.from('or: cannot find type Room in scope\n'));
+    hooks.onStdout?.(Buffer.alloc(20000,65));
+    hooks.onStderr?.(Buffer.alloc(20000,66));
+    return {state:'exited',code:1,signal:null};
+  };
+  await drive(ctx,fresh());
+  const saved=(await store.read())!;
+  assert.match(prompts[1]!,/Core.swift:32:9: cannot find type Room in scope/);
+  assert.match(status(saved),/Core.swift:32:9/);
+  assert.doesNotMatch(JSON.stringify([prompts,saved]),/PRIVATE_LOG|tmp\\?\/private|BBBBBBBBBBBB/);
+});
+
 test('broken Swift SDK stops before spending a revision and never stores raw diagnostics',async t=>{
   const {ctx,ws,store}=await setup(t);
   let workers=0;
@@ -135,6 +158,55 @@ test('broken Swift SDK stops before spending a revision and never stores raw dia
   const record=(await store.read())!;
   assert.equal(record.lastResult,'unavailable');
   assert.doesNotMatch(JSON.stringify(record),/PRIVATE_TOOL_OUTPUT|unit passed/);
+});
+
+test('blocked workers can hand off unchanged scoped work only for confirmed checks and fresh review',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  state.autonomy={fallback:false,stalls:1};
+  const stages:string[]=[];
+  ctx.agent=async job=>{
+    stages.push(job.key.stage);
+    if(job.key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'candidate');
+      return {key:job.key,decision:'blocked',workerStop:true,reason:'Worker reported a blocker: verify locally'};
+    }
+    return {key:job.key,decision:'approved'};
+  };
+  let checks=0;
+  ctx.command=async()=>({state:'exited',code:++checks===1?1:0,signal:null});
+  await drive(ctx,fresh());
+  const saved=(await store.read())!;
+  const snapshot=await inspect(ws,ws.baseline);
+  const actual:Observed={...resume,snapshot,process:'clear'};
+  const reason='Worker reported a blocker; inspect the task and workspace.';
+  const legacy:RecordV1={...saved,reason,state:{...saved.state,reason,workerStop:undefined,
+    snapshot:snapshot.tree,feedback:['unit failed (exit 1); reproduce with the approved check']}};
+  assert.partialDeepStrictEqual(reconcile(legacy,actual),{kind:'inspect',workerHandoff:true,proposed:{phase:'check'}});
+  assert.equal(saved.state.snapshot,snapshot.tree);
+  assert.match(status(saved),/resume/);
+  for(const record of [saved,legacy]){
+    for(const patch of [{child:{pid:1,startedAt:0}},{reservations:[]},{cleanupUnverified:true},{recovered:true},
+      {unapprovedPaths:['elsewhere']},{lastResult:'changes_requested'},{intent:{head:'',id:'',tree:'',kind:'implement'}}]){
+      assert.equal(reconcile({...record,...patch},actual).kind,'blocked');
+    }
+    for(const patch of [{tree:'bad'},{head:'bad'},{paths:[]},{paths:['elsewhere']}]){
+      assert.equal(reconcile(record,{...actual,snapshot:{...snapshot,...patch}}).kind,'blocked');
+    }
+    assert.equal(reconcile(record,{...actual,process:'unknown'}).kind,'blocked');
+    assert.equal(reconcile(record,{...actual,sourceFingerprint:'changed'}).kind,'reprepare');
+  }
+  assert.equal(reconcile({...legacy,state:{...legacy.state,reason:'Reviewer reported a blocker.'}},actual).kind,'blocked');
+  const retry={...ctx,start:undefined,resume};
+  await drive({...retry,resume:{...resume,confirm:async()=>false}},fresh());
+  assert.deepEqual(await store.read(),saved);
+  const failed=await drive(retry,fresh());
+  assert.equal(failed.phase,'blocked');
+  assert.equal(failed.attempt,1);
+  assert.deepEqual(stages,['implement']);
+  assert.equal(checks,1);
+  assert.equal((await drive(retry,fresh())).phase,'complete');
+  assert.deepEqual(stages,['implement','review','final']);
+  assert.equal(checks,3);
 });
 
 test('confirmed check-only recovery for exhausted fallback keeps the limit and requires fresh review',async t=>{

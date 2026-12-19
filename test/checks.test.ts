@@ -75,6 +75,20 @@ test('extracts only comparable numeric test summaries, never arbitrary numbers f
     assert.equal(testCounts(text),undefined);
 });
 
+test('check diagnostics identify failures without exposing absolute paths, fixture values or secrets',async()=>{
+  const {checkDiagnostic}=await import('../src/diagnostics.ts');
+  assert.equal(checkDiagnostic('C:\\Users\\Private\\ModelsTests.swift:14: error: ModelsTests.testCopy : XCTAssertEqual failed: ("secret") is not equal to ("token")'),
+    'ModelsTests.swift:14: ModelsTests.testCopy: XCTAssertEqual failed');
+  assert.equal(checkDiagnostic('/home/private/Core.swift:32:9: error: cannot find type Room in scope'),
+    'Core.swift:32:9: cannot find type Room in scope');
+  assert.equal(checkDiagnostic('error: Invalid manifest (compiled with: ["PRIVATE"])'),'Invalid Swift package manifest');
+  assert.equal(checkDiagnostic('PRIVATE_CHECK_OUTPUT'),undefined);
+  assert.equal(checkDiagnostic('error: PRIVATE_CHECK_OUTPUT'),undefined);
+  assert.equal(checkDiagnostic('error: process terminated with status 3221225781'),undefined);
+  assert.equal(checkDiagnostic('error: no such module MyLibrary'),'no such module MyLibrary');
+  assert.doesNotMatch(checkDiagnostic('error: bad request Authorization: Bearer PRIVATE_TOKEN') ?? '',/PRIVATE/);
+});
+
 test('toolchain errors are specific to the executable, not generic compiler or test failures', async()=>{
   const {toolchainIssue}=await import('../src/checks.ts');
   const missing="<unknown>:0: error: unable to load standard library for target 'x86_64-unknown-windows-msvc'";
@@ -85,6 +99,10 @@ test('toolchain errors are specific to the executable, not generic compiler or t
     assert.equal(toolchainIssue('swift',message),undefined);
   }
   assert.equal(toolchainIssue('not-swift',missing),undefined);
+  assert.match(toolchainIssue('swift.exe','',-1073741515)!,/PATH/);
+  assert.match(toolchainIssue('swift.exe','',3221225781)!,/PATH/);
+  assert.match(toolchainIssue('swift.exe','error: failed to launch test process with exit code 0xc0000135')!,/PATH/);
+  assert.equal(toolchainIssue('not-swift.exe','',3221225781),undefined);
 });
 
 test('sample plan discovers unit without parsing shell text or overriding manual checks',async t=>{

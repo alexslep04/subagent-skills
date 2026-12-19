@@ -64,7 +64,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
         const summary = resumeSummary(prior,proposal);
-        const selection = proposal.modeChoice ? 'Retry verification only' : 'Resume';
+        const selection = proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
         const autonomous = 'Continue in autonomous mode';
         const options = proposal.modeChoice==='required' ? [] : [selection];
         if (proposal.modeChoice) options.push(autonomous);
@@ -73,6 +73,11 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
           const choice = await ui.select(summary,options,{signal});
           if (choice !== 'View details') {
             if (!choice || !options.includes(choice) || choice==='Cancel' || signal.aborted) return false;
+            if (proposal.workerHandoff && !await ui.confirm('Is the worker blocker resolved?',[
+              'Confirm only after inspecting the workspace and resolving any safety or approval concerns.',
+              'Run approved checks on unchanged work. Failure stops without a worker retry.',
+              'Success resumes normal execution with independent review.',
+            ].join('\n'),{signal})) return false;
             if (choice===autonomous && !await ui.confirm('Enable autonomous mode for this run?', [
               'Allow further implementation and review while checks improve. This may increase model costs.',
               'After 3 stalled attempts, use an approved fallback if still available, otherwise stop.',

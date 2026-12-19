@@ -49,8 +49,14 @@ export function testCounts(text:string) {
 
 // Only recognize tool startup diagnostics. Compiler errors, assertions and
 // unknown nonzero exits remain implementation failures. Never return log text.
-export function toolchainIssue(executable:string, output:string):string | undefined {
+export function toolchainIssue(executable:string, output:string, exitCode?:number):string | undefined {
   const tool = executable.split(/[\\/]/).at(-1)!.toLowerCase().replace(/\.exe$/,'');
+  // Windows STATUS_DLL_NOT_FOUND may be returned by Swift itself or
+  // reported by SwiftPM when it launches the test executable.
+  if (tool==='swift' && (exitCode===3221225781 || exitCode===-1073741515 ||
+      /\b(?:exit code|exit status|signal code)[: ]+(?:0xc0000135|3221225781|-1073741515)\b/i.test(output))) {
+    return 'Swift runtime DLL missing. Check the Windows runtime and PATH, then restart Pi from a fresh terminal.';
+  }
   if (tool==='swift' && /error: unable to load standard library for target|Missing or empty JSON output from manifest compilation|error while loading shared libraries: libswift/i.test(output)) {
     return 'Swift toolchain unavailable. Check SDKROOT and PATH, then restart Pi from a fresh terminal.';
   }

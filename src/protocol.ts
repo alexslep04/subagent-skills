@@ -1,3 +1,6 @@
+import { safeDetail } from './diagnostics.ts';
+
+export const legacyBlocker='Worker reported a blocker; inspect the task and workspace.';
 export type AssignmentKey = {
   runId: string;
   taskId: string;
@@ -9,7 +12,7 @@ export type Result = { key: AssignmentKey } & (
   | { decision: 'done'; evidence: string[] }
   | { decision: 'approved' }
   | { decision: 'changes_requested'; feedback: string[] }
-  | { decision: 'blocked'; reason: string }
+  | { decision: 'blocked'; reason: string; workerStop?:true }
 );
 
 function object(value: unknown): value is Record<string, unknown> {
@@ -104,6 +107,7 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   let ended = false;
   let settled = false;
   let workerBlocked = false;
+  let blocker:{id:string;detail?:string;success?:boolean} | undefined;
   let unexpectedModel = false;
   const review = expected.stage === 'implement' ? undefined : decisions(expected);
   for await (const event of events(stdout)) {
@@ -115,7 +119,17 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
         ended = false;
         break;
       case 'tool_execution_start': case 'tool_execution_end':
-        if (event.toolName === 'report_blocker') workerBlocked = true;
+        if (event.toolName === 'report_blocker') {
+          const args=event.args;
+          if (!workerBlocked && event.type==='tool_execution_start' && text(event.toolCallId) &&
+              object(args) && (!Object.keys(args).length || (Object.keys(args).length===1 &&
+              text(args.reason) && args.reason.length<=300))) {
+            blocker={id:event.toolCallId,detail:text(args.reason) ? safeDetail(args.reason) : undefined};
+          } else if (event.type==='tool_execution_end' && blocker && !blocker.success &&
+              event.toolCallId===blocker.id && event.isError===false) blocker.success=true;
+          else blocker=undefined;
+          workerBlocked=true;
+        } else if (workerBlocked) blocker=undefined;
         break;
       case 'message_end':
         message = event.message;
@@ -140,6 +154,10 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   if (!settled || !object(message) || message.role !== 'assistant' || message.stopReason !== 'stop' ||
       !Array.isArray(message.content)) throw new SessionError('No successful final assistant message');
   if (review) return review.finish();
-  if (workerBlocked) return {key:expected,decision:'blocked',reason:'Worker reported a blocker; inspect the task and workspace.'};
+  if (workerBlocked) {
+    if (!blocker?.success) return {key:expected,decision:'blocked',reason:'Invalid worker blocker call; inspect manually.'};
+    return {key:expected,decision:'blocked',workerStop:true,
+      reason:'Worker reported a blocker: '+(blocker.detail || 'No explanation supplied.')};
+  }
   return {key:expected,decision:'done',evidence:[]};
 }

@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { next, stallLimit, usingFallback, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
-import { continuationChoice, retryableCheck, type Recovery } from './recover.ts';
+import { continuationChoice, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -118,8 +118,13 @@ export function status(record: RecordV1 | null, details = false) {
   if (action.kind !== 'blocked' && action.kind !== 'complete') lines.push('Stage: '+action.kind);
   if (reason) lines.push('Reason: '+clean(reason).slice(0,240));
   const choice=continuationChoice(record);
-  if (choice || retryableCheck(record)) {
-    if (lastResult==='checked' && state.feedback[0]) lines.push(brief(state.feedback[0],120));
+  if (workerHandoff(record)) {
+    if (state.feedback[0] && state.task?.checks.some(name=>state.feedback[0]!.startsWith(name+' failed (exit '))) {
+      lines.push(brief(state.feedback[0],details ? 320 : 160));
+    }
+    lines.push('Next: Inspect the workspace and resolve the blocker, then /orchestrate resume to retry verification.');
+  } else if (choice || retryableCheck(record)) {
+    if (lastResult==='checked' && state.feedback[0]) lines.push(brief(state.feedback[0],details ? 320 : 160));
     lines.push(choice ? 'Next: /orchestrate resume to inspect continuation options.' :
       'Next: Check the environment, then /orchestrate resume to retry checks on unchanged work.');
   } else if (unapprovedPaths.length) {
