@@ -8,6 +8,7 @@ import { inspect, openWorkspace } from '../src/git.ts';
 import { initial, type Plan } from '../src/loop.ts';
 import { openStore, type RecordV1 } from '../src/store.ts';
 import { drive, type RunContext } from '../src/run.ts';
+import { status } from '../src/view.ts';
 import { affected, reconcile, type Observed } from '../src/recover.ts';
 
 const entrypoint = fileURLToPath(new URL('./fixtures/scripted-agent.mjs', import.meta.url));
@@ -77,6 +78,19 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
   }
 });
 
+test('a missing relative executable fails at spawn without spending revisions or reporting a pass',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  ctx.checks.unit={executable:'./missing-tool-123',argv:['test']};
+  ctx.agent=async job=>{
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  const result=await drive(ctx,fresh());
+  assert.equal(result.attempt,1);
+  assert.equal((await store.read())!.lastResult,'unavailable');
+  assert.match(result.reason!,/unit.*executable/i);
+});
+
 test('broken Swift SDK stops before spending a revision and never stores raw diagnostics',async t=>{
   const {ctx,ws,store}=await setup(t);
   let workers=0;
@@ -101,6 +115,92 @@ test('broken Swift SDK stops before spending a revision and never stores raw dia
   const record=(await store.read())!;
   assert.equal(record.lastResult,'unavailable');
   assert.doesNotMatch(JSON.stringify(record),/PRIVATE_TOOL_OUTPUT|unit passed/);
+});
+
+test('confirmed check-only recovery for exhausted fallback keeps the limit and requires fresh review',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  state.attempt=4;
+  state.roles={...state.roles,fallback:model,fallbackEnabled:true};
+  const events:string[]=[];
+  let fail=true;
+  ctx.agent=async job=>{
+    events.push(job.key.stage);
+    if (job.key.stage==='implement') {
+      await writeFile(join(ws.path,'B.txt'),'fallback edit');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    assert.match(job.prompt,/unit passed/);
+    return {key:job.key,decision:'approved'};
+  };
+  ctx.command=async()=>{
+    events.push('check');
+    return {state:'exited',code:fail?1:0,signal:null};
+  };
+  const blocked=await drive(ctx,fresh());
+  assert.equal(blocked.reason,'Implementation attempts exhausted');
+  const record=(await store.read())!;
+  assert.match(status(record),/unit failed.*orchestrate resume/s);
+  const snapshot=await inspect(ws,ws.baseline);
+  const actual:Observed={...resume,process:'clear',snapshot};
+  for (const lastResult of ['blocked','error','changes_requested']) {
+    assert.equal(reconcile({...record,lastResult},actual).kind,'blocked');
+  }
+  assert.equal(reconcile({...record,cleanupUnverified:true},actual).kind,'blocked');
+  assert.equal(reconcile({...record,state:{...record.state,attempt:1}},actual).kind,'blocked');
+  assert.equal(reconcile(record,{...actual,process:'alive'}).kind,'blocked');
+  assert.equal(reconcile(record,{...actual,snapshot:{...snapshot,head:'new'}}).kind,'blocked');
+  assert.equal(reconcile(record,{...actual,snapshot:{...snapshot,paths:['other']}}).kind,'blocked');
+  assert.equal(reconcile(record,{...actual,sourceFingerprint:'new'}).kind,'reprepare');
+  const retry={...ctx,start:undefined,resume};
+  await drive({...retry,resume:{...resume,confirm:async p=>{
+    assert.ok('proposed' in p);
+    assert.equal(p.proposed.phase,'check');
+    assert.equal(p.proposed.attempt,4);
+    assert.match(p.reason,/unchanged.*no new implementation/i);
+    return false;
+  }}},fresh());
+  assert.deepEqual(await store.read(),record);
+  await writeFile(join(ws.path,'B.txt'),'edited');
+  await assert.rejects(drive(retry,fresh()),/changed/i);
+  await writeFile(join(ws.path,'B.txt'),'fallback edit');
+  assert.equal((await drive(retry,fresh())).phase,'blocked');
+  assert.deepEqual(events,['implement','check','check']);
+  fail=false;
+  assert.equal((await drive(retry,fresh())).phase,'complete');
+  assert.deepEqual(events,['implement','check','check','check','review','check','final']);
+  assert.equal(await git(ws.path,'show','HEAD:B.txt'),'fallback edit');
+});
+
+test('tool restoration can retry task and final verification without another worker',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  const launches:string[]=[];
+  ctx.agent=async job=>{
+    launches.push(job.key.stage);
+    if(job.key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'work');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    return {key:job.key,decision:'approved'};
+  };
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  let calls=0;
+  ctx.command=async(_spec,_signal,hooks)=>{
+    calls++;
+    if(calls===1 || calls===3){
+      hooks.onStdout?.(Buffer.from('error: unable to load standard library for target'));
+      return {state:'exited',code:1,signal:null};
+    }
+    return {state:'exited',code:0,signal:null};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'blocked');
+  assert.match(status(await store.read()),/SDKROOT.*orchestrate resume/s);
+  const retry={...ctx,start:undefined,resume};
+  const finalBlock=await drive(retry,fresh());
+  assert.equal(finalBlock.phase,'blocked');
+  assert.equal(finalBlock.history.length,1);
+  assert.equal((await drive(retry,fresh())).phase,'complete');
+  assert.equal(calls,4);
+  assert.deepEqual(launches,['implement','review','final']);
 });
 
 test('old scope block with verified Swift output rechecks unchanged work without resetting attempts',async t=>{

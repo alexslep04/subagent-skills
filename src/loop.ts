@@ -87,9 +87,11 @@ export function initial(plan: Plan, roles: Roles): State {
 }
 
 const workerAttempts = 3;
+export function attemptsExhausted(s:State) {
+  return s.attempt >= workerAttempts + (s.roles.fallbackEnabled && s.roles.fallback ? 1 : 0);
+}
 function revise(s: State, feedback: string[]): State {
-  const fallbackAvailable = s.attempt === workerAttempts && s.roles.fallbackEnabled && s.roles.fallback;
-  if (s.attempt >= workerAttempts && !fallbackAvailable) {
+  if (attemptsExhausted(s)) {
     return block({ ...s, feedback }, 'Implementation attempts exhausted');
   }
   return { ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };

@@ -1,5 +1,5 @@
 import { inScope, type Snapshot } from './git.ts';
-import { apply, next, type Plan, type State } from './loop.ts';
+import { apply, attemptsExhausted, next, type Plan, type State } from './loop.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
@@ -25,6 +25,18 @@ export function affected(plan: Plan, paths: string[], touched: RecordV1['touched
   return plan.tasks.filter(task => impacted.has(task.id)).map(task => task.id);
 }
 
+// Older exhausted runs have no toolchain classification. Only a failed check
+// (never a review verdict or worker blocker) can authorize re-verification.
+export function retryableCheck(record:RecordV1) {
+  const {state,lastResult}=record;
+  if (record.phase!=='blocked' || state.phase!=='blocked' || record.child || record.intent ||
+      record.cleanupUnverified || record.recovered || record.unapprovedPaths?.length) return;
+  if (lastResult!=='unavailable' && !(lastResult==='checked' && state.task &&
+      state.reason==='Implementation attempts exhausted' && attemptsExhausted(state))) return;
+  if (state.task) return state.task.checks.length ? 'check' : undefined;
+  if (state.history.length===state.plan.tasks.length && state.plan.finalChecks.length) return 'final-check';
+}
+
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
 export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const { state, intent } = record;
@@ -38,6 +50,17 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   if (actual.sourceFingerprint !== state.plan.sourceFingerprint ||
       JSON.stringify(actual.instructions) !== JSON.stringify(state.plan.instructions)) {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
+  }
+  const retry=retryableCheck(record);
+  if (retry) {
+    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length) {
+      return {kind:'blocked',reason:'Workspace changed since the failed check. Restore the unchanged snapshot before retrying.'};
+    }
+    if (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
+      return {kind:'blocked',reason:'Cannot retry checks outside the approved task scope'};
+    }
+    return {kind:'inspect',reason:'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted. Required review still applies.',
+      proposed:{...state,phase:retry,sequence:state.sequence+1,reason:undefined,evidence:[]}};
   }
   const effect = next(state);
   const stage = state.task ? 'review' : 'final-review';

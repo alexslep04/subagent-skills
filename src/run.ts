@@ -42,6 +42,7 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
         kind:'unavailable',id:action.id,snapshot:before.tree,reason:name+': '+reason,
       });
       if (blocker) return unavailable(blocker);
+      const {executable}=check;
       let issue:string | undefined;
       // Keep a small overlap per stream for messages split across pipe reads.
       function watch(activity?: (chunk:Buffer)=>void) {
@@ -50,13 +51,22 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
           activity?.(chunk);
           if (issue) return;
           const text=tail+chunk.toString('utf8');
-          issue=toolchainIssue(check!.executable,text);
+          issue=toolchainIssue(executable,text);
           tail=text.slice(-160);
         };
       }
-      const exit = await (ctx.command ?? runProcess)({ executable:check.executable, argv, cwd }, signal, {
-        ...hooks, onStdout:watch(hooks.onStdout), onStderr:watch(hooks.onStderr),
-      });
+      let exit;
+      try {
+        exit = await (ctx.command ?? runProcess)({ executable, argv, cwd }, signal, {
+          ...hooks, onStdout:watch(hooks.onStdout), onStderr:watch(hooks.onStderr),
+        });
+      } catch (error) {
+        const {syscall,code}=error as NodeJS.ErrnoException;
+        if (!signal.aborted && syscall?.startsWith('spawn ') && (code==='ENOENT' || code==='EACCES')) {
+          return unavailable('Cannot launch the approved executable. Check its installation and permissions.');
+        }
+        throw error;
+      }
       if (exit.state === 'recovery-required') throw Error('recovery-required');
       signal.throwIfAborted();
       if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };

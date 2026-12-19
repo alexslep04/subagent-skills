@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { next, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
-import type { Recovery } from './recover.ts';
+import { retryableCheck, type Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -110,7 +110,10 @@ export function status(record: RecordV1 | null, details = false) {
   }
   if (action.kind !== 'blocked' && action.kind !== 'complete') lines.push('Stage: '+action.kind);
   if (reason) lines.push('Reason: '+clean(reason).slice(0,240));
-  if (unapprovedPaths.length) {
+  if (retryableCheck(record)) {
+    if (lastResult==='checked' && state.feedback[0]) lines.push(brief(state.feedback[0],120));
+    lines.push('Next: Check the environment, then /orchestrate resume to retry checks on unchanged work.');
+  } else if (unapprovedPaths.length) {
     const shown = details ? unapprovedPaths : unapprovedPaths.slice(0,3);
     lines.push(...shown.map(path=>'  '+(details ? clean(path) : brief(path,120))));
     if (shown.length < unapprovedPaths.length) lines.push(`  … ${unapprovedPaths.length-shown.length} more`);
