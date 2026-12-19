@@ -53,11 +53,19 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   }
   // Older launchers discarded the underlying worker error. Never infer success from it.
   // Offer a verified, user-confirmed handoff of existing edits, not a replay of the worker.
-  const legacyEdits = effect.kind === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
-    record.lastResult === 'error' && state.reason === 'implement failed; inspect provider, executable or workspace' &&
-    record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
-    snapshot.head === record.head && snapshot.tree !== state.snapshot && snapshot.paths.length > 0 &&
+  const scopedWorker = effect.kind === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
+    record.lastResult === 'error' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
+    snapshot.head === record.head && snapshot.paths.length > 0 &&
     !!state.task?.checks.length && snapshot.paths.every(path=>inScope(path,state.task!.scope));
+  const artifact = scopedWorker && state.reason === 'Worker changed unapproved paths' && snapshot.generated?.length;
+  // The failed revision may have produced only a build artifact. Recheck the
+  // existing work even if its filtered tree is identical to the last attempt.
+  if (artifact && snapshot.tree === state.snapshot) {
+    return {kind:'inspect',reason:`Exclude verified Swift test output (${snapshot.generated!.join(', ')}) and run fresh checks and review?`,
+      invalidated:['checks','review'],proposed:{...state,phase:'check',sequence:state.sequence+1,evidence:[],reason:undefined}};
+  }
+  const legacyEdits = scopedWorker && snapshot.tree !== state.snapshot &&
+    (artifact || state.reason === 'implement failed; inspect provider, executable or workspace');
   if ((effect.kind === 'blocked' && !legacyEdits) || effect.kind === 'complete') {
     return { kind: 'blocked', reason: state.reason ?? 'Run already complete' };
   }

@@ -1,6 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFile, readFile } from 'node:fs/promises';
+import { writeFile, readFile, mkdir, rename, symlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { git, repo } from './fixtures/repo.ts';
 import { checkpoint, inspect, openWorkspace } from '../src/git.ts';
@@ -10,6 +10,70 @@ async function fixture(t: TestContext) {
   t.after(f.cleanup);
   return openWorkspace(f.root, 'first-run');
 }
+
+async function swiftPackage(t:TestContext) {
+  const ws=await fixture(t);
+  const dir=join(ws.path,'Packages/Core');
+  const products=join(dir,'.build/out/Products');
+  const bundle=join(products,'Debug-windows-x86_64/Core_CoreTests.bundle');
+  await mkdir(bundle,{recursive:true});
+  await writeFile(join(ws.path,'.gitignore'),'.build/\n');
+  await writeFile(join(dir,'Package.swift'),'// swift-tools-version: 6.0');
+  const file=join(dir,'Info.plist');
+  const output=join(bundle,'Info.plist');
+  const xml=`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleIdentifier</key><string>core.CoreTests.resources</string>
+<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+<key>CFBundleName</key><string>Core_CoreTests</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+</dict></plist>`;
+  return {ws,products,file,output,xml};
+}
+
+test('Swift test bundle duplicate does not change verification tree or enter the checkpoint',async t=>{
+  const {ws,file,output,xml}=await swiftPackage(t);
+  const before=await inspect(ws,ws.baseline);
+  await writeFile(file,xml);
+  await writeFile(output,xml);
+  const after=await inspect(ws,ws.baseline);
+  assert.equal(after.tree,before.tree);
+  assert.deepEqual(after.generated,['Packages/Core/Info.plist']);
+  assert.doesNotMatch(after.diff,/Info.plist/);
+  const commit=await checkpoint(ws,after,['.gitignore','Packages/Core/Package.swift']);
+  assert.equal(await git(ws.path,'ls-tree',commit,'--','Packages/Core/Info.plist'),'');
+  assert.equal(await readFile(file,'utf8'),xml);
+});
+
+test('plists without proof, app metadata, linked products and staged or tracked files stay in scope checks',async t=>{
+  const {ws,file,output,products,xml}=await swiftPackage(t);
+  const visible=async()=>assert.ok((await inspect(ws,ws.baseline)).paths.includes('Packages/Core/Info.plist'));
+  await writeFile(file,xml);
+  await visible();
+  await writeFile(output,xml+' ');
+  await visible();
+  const app=xml.replace('BNDL','APPL');
+  await writeFile(file,app);
+  await writeFile(output,app);
+  await visible();
+  const custom=xml.replace('CFBundleDevelopmentRegion','CustomAppConfiguration');
+  await writeFile(file,custom);
+  await writeFile(output,custom);
+  await visible();
+  await writeFile(file,xml);
+  await writeFile(output,xml);
+  await rename(products,products+'-real');
+  await symlink(products+'-real',products,'junction');
+  await visible();
+  await rename(products,products+'-link');
+  await rename(products+'-real',products);
+  await git(ws.path,'add','Packages/Core/Info.plist');
+  await visible();
+  await git(ws.path,'commit','-m','tracked metadata');
+  await visible();
+});
 
 test('rejects unborn or dirty sources and unsafe run names', async t => {
   const f = await repo(true);

@@ -1,3 +1,4 @@
+import { swiftTestDuplicate } from './swift-artifact.ts';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,7 +7,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 export type Workspace = { root: string; path: string; branch: string; baseline: string };
-export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; diff: string };
+export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; generated?: string[]; diff: string };
 
 export async function git(cwd: string, args: string[], index?: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
@@ -108,15 +109,28 @@ export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
   try {
     await git(path, ['read-tree',head], index);
     await git(path, ['add','--all','--','.'], index);
-    const tree = (await git(path, ['write-tree'], index)).trim();
+    let tree = (await git(path, ['write-tree'], index)).trim();
+    const paths = await changedPaths(ws, base, tree);
+    const generated:string[] = [];
+    for (const name of paths) {
+      if (!name.endsWith('Info.plist') || !await swiftTestDuplicate(path,name)) continue;
+      // Check the real index and both committed trees. Only edit our temporary index.
+      if (await git(path,['ls-files','--cached','--',name]) ||
+          await git(path,['ls-tree',head,'--',name]) ||
+          (base!==head && await git(path,['ls-tree',base,'--',name]))) continue;
+      generated.push(name);
+    }
+    if (generated.length) {
+      await git(path,['update-index','--force-remove','--',...generated],index);
+      tree = (await git(path,['write-tree'],index)).trim();
+    }
     const diffArgs = ['diff','--no-renames','--no-ext-diff','--no-textconv'];
-    const [paths, diff, meta] = await Promise.all([
-      changedPaths(ws, base, tree),
+    const [diff, meta] = await Promise.all([
       git(path, [...diffArgs,'--binary',base,tree,'--']),
       git(path, ['log','-1','--format=%T %P',head]),
     ]);
     const [headTree, ...parents] = meta.trim().split(' ');
-    return { base, head, headTree: headTree!, parents, tree, paths, diff };
+    return { base, head, headTree: headTree!, parents, tree, paths:paths.filter(p=>!generated.includes(p)), generated, diff };
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 

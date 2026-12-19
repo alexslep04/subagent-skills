@@ -77,6 +77,30 @@ test('aborted before spawn, missing checks, unavailable executables and quota er
   }
 });
 
+test('old scope block with verified Swift output rechecks unchanged work without resetting attempts',async t=>{
+  const {ws,state}=await setup(t);
+  const reason='Worker changed unapproved paths';
+  await writeFile(join(ws.path,'B.txt'),'existing');
+  const snapshot={...await inspect(ws,ws.baseline),generated:['Info.plist']};
+  const saved:RecordV1={version:1,ws,head:ws.baseline,phase:'blocked',reason,lastResult:'error',
+    state:{...state,phase:'blocked',snapshot:snapshot.tree,attempt:3,sequence:6,reason},
+    touched:{},reservations:['demo:5']};
+  const actual:Observed={...resume,process:'clear',snapshot,changed:[]};
+  const result=reconcile(saved,actual);
+  assert.ok('proposed' in result);
+  assert.equal(result.proposed.phase,'check');
+  assert.equal(result.proposed.attempt,3);
+  assert.equal(result.proposed.snapshot,snapshot.tree);
+  assert.match(result.reason,/Info.plist/);
+  for (const bad of [{generated:[]},{head:'other'},{paths:['unrelated.txt']},{paths:[]}]) {
+    assert.equal(reconcile(saved,{...actual,snapshot:{...snapshot,...bad}}).kind,'blocked');
+  }
+  assert.equal(reconcile({...saved,cleanupUnverified:true},actual).kind,'blocked');
+  assert.equal(reconcile({...saved,lastResult:'blocked'},actual).kind,'blocked');
+  assert.equal(reconcile({...saved,reservations:[]},actual).kind,'blocked');
+  assert.equal(reconcile(saved,{...actual,process:'alive'}).kind,'blocked');
+});
+
 test('legacy implementation failure: offer existing scoped edits for fresh checks and review only after confirmation',async t=>{
   const {ctx,ws,store}=await setup(t);
   await drive({...ctx,agent:async()=>{ throw Error('old failure'); }},fresh());
