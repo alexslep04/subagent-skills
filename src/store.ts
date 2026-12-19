@@ -18,6 +18,7 @@ export type RecordV1 = {
   intent?: { id: string; kind: string; tree: string; head: string };
   child?: { pid: number; startedAt: number };
   lastResult?: string;
+  unapprovedPaths?: string[];
   retryReview?: 'review' | 'final-review';
   recovered?: boolean;
   cleanupUnverified?: boolean;

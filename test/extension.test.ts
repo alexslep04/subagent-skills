@@ -168,7 +168,7 @@ test('a three-phase roadmap submits the approved context and rejects changes dur
   assert.match(p.notes.at(-1)!,/Validated 3 tasks/);
 });
 
-test('deferred phases are visible at approval, launch and completion but never dispatched', {timeout:25000},async t=>{
+test('deferred phases appear in approvals and details, not compact notifications or dispatch', {timeout:25000},async t=>{
   const f=await roadmap(t);
   const jobs:string[]=[];
   const p=f.session(async job=>{
@@ -191,8 +191,36 @@ test('deferred phases are visible at approval, launch and completion but never d
   await p.command('start roadmap.md');
   assert.match(p.confirmations.at(-1)!,/Deferred.*live/s);
   for(let i=0;i<200 && !p.notes.some(n=>n.includes('Ready for manual integration'));i++) await new Promise(r=>setTimeout(r,75));
-  assert.match(p.notes.at(-1)!,/complete.*Deferred.*live.*prepare again/is);
+  const notification=p.notes.at(-1)!;
+  assert.match(notification,/complete.*1\/1.*Ready for manual integration/s);
+  assert.doesNotMatch(notification,/complete.*complete|Deferred|Device approval required|Last result|orchestrate-demo/i);
+  await p.command('status');
+  assert.equal(p.notes.at(-1),notification);
+  await p.command('status --details');
+  assert.match(p.notes.at(-1)!,/Last result.*Deferred.*live.*prepare again/is);
+  assert.ok(p.notes.at(-1)!.includes((await f.store.read())!.ws.path));
   assert.deepEqual(jobs,['one','one']);
+});
+
+test('scope violation shows the worker and offending file once, with worktree behind details', {timeout:15000},async t=>{
+  const f=await fixture(t);
+  const p=f.session(async job=>{
+    await writeFile(join(job.cwd,'Info.plist'),'real app settings');
+    return {key:job.key,decision:'done',evidence:[]};
+  });
+  await p.command('setup');
+  await p.command('start '+f.source);
+  for(let i=0;i<150 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,60));
+  const record=(await f.store.read())!;
+  const compact=p.notes.at(-1)!;
+  assert.match(compact,/blocked.*one.*0\/1.*Worker: fixture\/agent.*revision 0\/2.*unapproved paths.*Info.plist.*Next:/s);
+  assert.doesNotMatch(compact,/blocked.*blocked|Last result|Deferred/is);
+  assert.ok(!compact.includes(record.ws.path));
+  await p.command('status');
+  assert.equal(p.notes.at(-1),compact);
+  await p.command('status --details');
+  assert.ok(p.notes.at(-1)!.includes(record.ws.path));
+  assert.match(p.notes.at(-1)!,/Info.plist/);
 });
 
 test('linked file changed during launch prevents worktree creation',async t=>{
@@ -299,7 +327,8 @@ for (const stop of ['pause','reload','new','quit']) test(`responsive while worki
   assert.equal(launches, 1);
   const reader = f.session();
   await reader.command('status');
-  assert.match(reader.notes.join(' '), /implement/);
+  assert.match(reader.notes.join(' '), /running.*one.*0\/1.*fixture\/agent.*implement/s);
+  assert.ok(!reader.notes.join(' ').includes((await f.store.read())!.ws.path));
   if (stop === 'pause') await p.command('pause');
   else await p.event('session_shutdown', { reason: stop });
   assert.equal((await f.store.read())?.phase, 'paused');

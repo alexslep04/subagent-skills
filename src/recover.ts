@@ -57,11 +57,16 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     record.lastResult === 'error' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
     snapshot.head === record.head && snapshot.paths.length > 0 &&
     !!state.task?.checks.length && snapshot.paths.every(path=>inScope(path,state.task!.scope));
-  const artifact = scopedWorker && state.reason === 'Worker changed unapproved paths' && snapshot.generated?.length;
+  const generated = snapshot.generated ?? [];
+  const artifact = scopedWorker && state.reason === 'Worker changed unapproved paths' &&
+    !record.unapprovedPaths?.length && generated.some(file => {
+      const packageDir = file.slice(0,file.lastIndexOf('/')+1);
+      return snapshot.paths.some(path=>path.startsWith(packageDir));
+    });
   // The failed revision may have produced only a build artifact. Recheck the
   // existing work even if its filtered tree is identical to the last attempt.
   if (artifact && snapshot.tree === state.snapshot) {
-    return {kind:'inspect',reason:`Exclude verified Swift test output (${snapshot.generated!.join(', ')}) and run fresh checks and review?`,
+    return {kind:'inspect',reason:`Exclude verified Swift test output (${generated.join(', ')}) and run fresh checks and review?`,
       invalidated:['checks','review'],proposed:{...state,phase:'check',sequence:state.sequence+1,evidence:[],reason:undefined}};
   }
   const legacyEdits = scopedWorker && snapshot.tree !== state.snapshot &&

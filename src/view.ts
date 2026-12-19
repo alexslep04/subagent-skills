@@ -95,13 +95,36 @@ export function render(state: State, events: SafeEvent[]): string[] {
   if (state.task) parts.push(state.attempt > 3 ? 'fallback' : `revision ${state.attempt - 1}/2`);
   return [parts.filter(Boolean).join(' · '), ...events.slice(-3).map(event => `  › ${event}`)];
 }
-export function status(record: RecordV1 | null) {
+export function status(record: RecordV1 | null, details = false) {
   if (!record) return 'No orchestration run. Use /orchestrate setup, then /orchestrate start.';
-  const { state, ws, phase, reason, lastResult } = record;
-  return [`${phase} · ${render(state, [])[0]}`, clean(ws.path),
-    lastResult && `Last result: ${clean(lastResult)}`,
-    reason && `Reason: ${clean(reason).slice(0, 240)}`,
-    ...deferredSummary(state.plan),
-    phase === 'complete' ? `Ready for manual integration: ${clean(ws.branch)}` : undefined,
-  ].filter(Boolean).join('\n');
+  const { state, ws, phase, reason, lastResult, unapprovedPaths = [] } = record;
+  const { task, plan, attempt, roles } = state;
+  const action = next(state);
+  const progress = `${state.history.length}/${plan.tasks.length} tasks`;
+  const lines = [[phase, task && brief(task.id,40), progress].filter(Boolean).join(' · ')];
+  if ('model' in action && action.kind !== 'implement') {
+    lines.push(`Reviewer: ${label(action.model)}`);
+  } else if (task) {
+    lines.push(attempt > 3 && roles.fallback ? `Fallback: ${label(roles.fallback)}` :
+      `Worker: ${label(roles.worker)} · revision ${attempt-1}/2`);
+  }
+  if (action.kind !== 'blocked' && action.kind !== 'complete') lines.push('Stage: '+action.kind);
+  if (reason) lines.push('Reason: '+clean(reason).slice(0,240));
+  if (unapprovedPaths.length) {
+    const shown = details ? unapprovedPaths : unapprovedPaths.slice(0,3);
+    lines.push(...shown.map(path=>'  '+(details ? clean(path) : brief(path,120))));
+    if (shown.length < unapprovedPaths.length) lines.push(`  … ${unapprovedPaths.length-shown.length} more`);
+    lines.push('Next: Review out-of-scope changes. See /orchestrate status --details.');
+  } else if (reason === 'Worker changed unapproved paths') {
+    lines.push('Next: Use /orchestrate resume to check for verified build output.');
+  } else if (phase === 'paused' || phase === 'interrupted') {
+    lines.push('Next: Inspect /orchestrate resume.');
+  }
+  if (details) {
+    lines.push(clean(ws.path));
+    if (lastResult) lines.push('Last result: '+clean(lastResult));
+    lines.push(...deferredSummary(plan));
+  }
+  if (phase === 'complete') lines.push('Ready for manual integration: '+clean(ws.branch));
+  return lines.join('\n');
 }

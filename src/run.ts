@@ -87,7 +87,7 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const touched = proposal.proposed.history.length > prior.state.history.length && prior.state.task
     ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
   return { ...prior, state: proposal.proposed, phase: 'ready', head: snapshot.head, touched,
-    intent: undefined, child: undefined, reason: undefined, retryReview: undefined };
+    intent: undefined, child: undefined, reason: undefined, retryReview: undefined, unapprovedPaths: undefined };
 }
 
 export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State> {
@@ -142,8 +142,11 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
           (retry ? ' Use /orchestrate resume to retry review on the unchanged snapshot.' : '') };
         after = before;
       }
+      let unapprovedPaths: string[] | undefined;
       if (action.kind === 'implement' && outcome.kind === 'result') {
-        if (!after.paths.every(path => inScope(path, state.task!.scope))) {
+        const outside = after.paths.filter(path => !inScope(path, state.task!.scope));
+        if (outside.length) {
+          unapprovedPaths = outside;
           outcome = { kind: 'error', reason: 'Worker changed unapproved paths' };
         } else if (outcome.result.decision === 'done' && !after.paths.length) {
           outcome = { kind: 'error', reason: 'Worker finished with no changes to review.' };
@@ -160,7 +163,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       }
       const updated = apply(state, outcome);
       const touched = action.kind === 'checkpoint' ? { ...record.touched, [action.taskId]: before.paths } : record.touched;
-      await save({ state: updated, head: after.head, phase: 'ready', touched, intent: undefined, child: undefined,
+      await save({ state: updated, head: after.head, phase: 'ready', touched, unapprovedPaths, intent: undefined, child: undefined,
         retryReview: outcome.kind === 'error' && (action.kind === 'review' || action.kind === 'final-review') ? action.kind : undefined,
         lastResult: outcome.kind === 'result' ? outcome.result.decision : outcome.kind });
     }

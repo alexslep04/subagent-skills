@@ -71,7 +71,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
             if (await fingerprint(cached.path) !== plan.sourceFingerprint) throw Error('Plan changed during resume');
             return true;
           }
-          const details = [status(prior),proposal.reason,...resumeImpact(proposal),settingsSummary(config)];
+          const details = [status(prior,true),proposal.reason,...resumeImpact(proposal),settingsSummary(config)];
           if (proposal.diff) details.push('Diff preview (up to 2,000 characters):',...proposal.diff.split('\n').map(clean));
           if (await ui.select(details.join('\n'),['Back','Cancel'],{signal}) !== 'Back') return false;
         }
@@ -226,7 +226,7 @@ export function register(pi: ExtensionAPI, options: Options) {
       }
       const controller = new AbortController();
       try {
-        if (action === 'status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read()));
+        if (action === 'status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read(),arg === '--details'));
         if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active. Pause it first.', 'warning');
         pending = controller;
         if (action === 'setup' && !await ensureGit(ctx.cwd,ctx.ui,controller.signal)) return;

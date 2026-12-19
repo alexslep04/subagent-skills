@@ -98,6 +98,8 @@ test('old scope block with verified Swift output rechecks unchanged work without
   assert.equal(reconcile({...saved,cleanupUnverified:true},actual).kind,'blocked');
   assert.equal(reconcile({...saved,lastResult:'blocked'},actual).kind,'blocked');
   assert.equal(reconcile({...saved,reservations:[]},actual).kind,'blocked');
+  assert.equal(reconcile({...saved,unapprovedPaths:['outside.txt']},actual).kind,'blocked');
+  assert.equal(reconcile(saved,{...actual,snapshot:{...snapshot,generated:['Unrelated/Info.plist']}}).kind,'blocked');
   assert.equal(reconcile(saved,{...actual,process:'alive'}).kind,'blocked');
 });
 
