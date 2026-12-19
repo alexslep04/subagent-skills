@@ -9,6 +9,13 @@ const plan = {tasks:[{id:'a',requirements:'work',acceptance:['verified'],scope:[
 const call = {type:'toolCall',id:'a',name:'submit_plan',arguments:plan};
 const message = (...content:unknown[])=>({content,stopReason:'toolUse'} as AssistantMessage);
 
+test('plan tool distinguishes current blockers from later evidence at submission',()=>{
+  const fields=submissions.plan.parameters.properties;
+  assert.match(Reflect.get(fields.blockers,'description'),/entry prerequisite/i);
+  assert.match(Reflect.get(fields.deferred,'description'),/exit evidence/i);
+  assert.match(Reflect.get(fields.completion,'description'),/approved portion/i);
+});
+
 test('only one typed proposal is ingested; text is never a substitute',()=>{
   assert.deepEqual(submission(message(prose,call),submissions.plan),plan);
   const assignments={roles:{worker:{provider:'local',id:'worker'},fallback:null}};

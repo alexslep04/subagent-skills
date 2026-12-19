@@ -78,6 +78,37 @@ test('fixture-only prefix keeps later gates out of execution; genuine blockers r
   assert.equal(f.approvals.length,1);
 });
 
+test('exit evidence gates the successor, not the work producing it; a true entry gate still blocks',async()=>{
+  const f=fixture();
+  f.input.source=[
+    'Work in order. A: build and demonstrate a device client. B: expand to multiple clients.',
+    'Evidence needed before proceeding: phase A must pass a physical device demo before B.',
+    'Start with fixture tests. Confirm deployment target before creating the app.',
+  ].join('\n');
+  const deferred=[
+    {id:'app',reason:'Confirm deployment target before creating the app'},
+    {id:'demo',reason:'Physical demonstration of A pending'},
+    {id:'B',reason:'Requires recorded A demonstration'},
+  ];
+  f.input.translate=async(_model,prompt)=>{
+    const instructions=prompt.split('Source plan:')[0]!;
+    assert.match(instructions,/entry prerequisites/i);
+    assert.match(instructions,/exit criteria/i);
+    assert.match(instructions,/do not require.*evidence.*before.*produc/i);
+    assert.match(instructions,/before B.*not.*before A/i);
+    return {tasks:[{...format,id:'A1',requirements:'Build fixture decoder',acceptance:['fixture tests pass']}],
+      completion:['Fixture decoder tested'],finalChecks:['unit'],deferred};
+  };
+  const plan=await prepare(f.input);
+  assert.deepEqual(plan.tasks.map(task=>task.id),['A1']);
+  assert.deepEqual(plan.deferred,deferred);
+  assert.deepEqual(plan.completion,['Fixture decoder tested']);
+  f.input.source='Start with B only. Phase A must already have passed its demonstration.';
+  f.input.translate=async()=>({...draft,blockers:['No evidence is supplied that A passed.']});
+  await assert.rejects(prepare(f.input),/Preparation blocked: No evidence is supplied that A passed/);
+  assert.equal(f.approvals.length,1);
+});
+
 test('translator sees plan-only as the confirmed methodology, not an extra stage or a ban on implementation', async () => {
   const f = fixture();
   f.input.source = 'Use plan-only mode. Implement exactly two tasks in order.\n' + source;

@@ -15,9 +15,14 @@ const task = Type.Object({
 export const submissions = {
   plan: {
     name:'submit_plan', description:'Propose the tasks and checks for user approval, or flag unresolved blockers. Does not start work.',
-    parameters:Type.Object({tasks:Type.Array(task),completion:strings,finalChecks:strings,
-      finalReview:optionalText,blockers:Type.Optional(strings),
-      deferred:Type.Optional(Type.Array(Type.Object({id:Type.String(),reason:Type.String()},{additionalProperties:false})))},{additionalProperties:false}),
+    parameters:Type.Object({
+      tasks:Type.Array(task),
+      completion:Type.Array(Type.String(),{description:'Criteria to verify for the approved portion only, not evidence already obtained.'}),
+      finalChecks:strings, finalReview:optionalText,
+      blockers:Type.Optional(Type.Array(Type.String(),{description:'Missing entry prerequisites or unresolved requirements preventing safe preparation now. Not evidence this work will produce.'})),
+      deferred:Type.Optional(Type.Array(Type.Object({id:Type.String(),reason:Type.String()},{additionalProperties:false}),
+        {description:'Excluded steps and successor phases waiting for human decisions or exit evidence from earlier work. State the unmet gate.'})),
+    },{additionalProperties:false}),
   },
   models: {
     name:'suggest_models', description:'Propose model assignments or partial changes for user approval. Omit unchanged roles. Clear an optional role with null.',
