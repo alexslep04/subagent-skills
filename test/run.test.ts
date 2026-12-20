@@ -31,6 +31,62 @@ async function setup(t: TestContext, ids = ['B']) {
   return { ws, state, store, ctx };
 }
 
+const requested='testVisibleSlotWithoutCardIdentityIsUnsafe';
+for (const mode of ['approve','missing','repeat','failed','legacy'] as const) {
+  test('named evidence refresh: '+mode,async t=>{
+    const {ctx,ws,store,state}=await setup(t);
+    let workers=0,reviews=0,checks=0;
+    if(mode==='legacy') state.autonomy={stalls:0,fallback:false};
+    ctx.command=async(_spec,_signal,hooks)=>{
+      checks++;
+      hooks.onStdout?.(Buffer.from("PRIVATE_LOG\nTest Case 'Suite.testFirst' passed (0.01 seconds)\n"));
+      if(checks>1 && mode!=='missing'){
+        hooks.onStderr?.(Buffer.from("Test Case 'Suite."+requested.slice(0,15)));
+        hooks.onStderr?.(Buffer.from(requested.slice(15)+"' passed (0.008 seconds)\r\r\nExecuted 2 tests, with 0 failures\n"));
+      }
+      return {state:'exited',code:checks===2&&mode==='failed'?1:0,signal:null};
+    };
+    ctx.agent=async({key,prompt})=>{
+      if(key.stage==='implement'){
+        if(++workers===1) await writeFile(join(ws.path,'B.txt'),'fixed');
+        return {key,decision:'done',evidence:[requested]};
+      }
+      if(key.stage==='final') return {key,decision:'approved'};
+      reviews++;
+      assert.doesNotMatch(prompt,/PRIVATE_LOG/);
+      if(reviews===1){
+        if(mode==='legacy') return {key,decision:'changes_requested',feedback:['Provide named test output for '+requested+'; no code change is needed.']};
+        assert.match(prompt,/Suite.testFirst/);
+        assert.ok(!prompt.includes(requested));
+      } else assert.match(prompt,/Suite\.testVisibleSlotWithoutCardIdentityIsUnsafe/);
+      if(reviews===1||mode==='repeat') return {key,decision:'evidence_requested',testName:requested};
+      return {key,decision:'approved'};
+    };
+    let result=await drive(ctx,fresh());
+    if(mode==='legacy'){
+      const prior=(await store.read())!;
+      assert.equal(prior.lastResult,'no_progress');
+      const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline),changed:[]};
+      const recovery=reconcile(prior,actual);
+      assert.partialDeepStrictEqual(recovery,{kind:'inspect',proposed:{phase:'check',attempt:workers,autonomy:{stalls:3}}});
+      for(const bad of [{...prior,reservations:[]},{...prior,state:{...prior.state,previousReview:['Fix the implementation']}}]){
+        const p=reconcile(bad,actual);
+        assert.ok(!('proposed' in p)||p.proposed.phase!=='check');
+      }
+      assert.equal(reconcile(prior,{...actual,changed:['B.txt']}).kind,'blocked');
+      await drive({...ctx,start:undefined,resume:{...resume,confirm:async()=>false}},fresh());
+      assert.deepEqual(await store.read(),prior);
+      result=await drive({...ctx,start:undefined,resume},fresh());
+      assert.equal(workers,prior.state.attempt);
+    } else assert.equal(workers,1);
+    const ok=mode==='approve'||mode==='legacy';
+    assert.equal(result.phase,ok?'complete':'blocked');
+    assert.equal(checks,ok?3:2);
+    assert.equal(reviews,mode==='missing'||mode==='failed'?1:2);
+    assert.doesNotMatch(JSON.stringify(await store.read()),/PRIVATE_LOG/);
+  });
+}
+
 test('two real tasks: failed check, review rejection, revision, two Git checkpoints and final review', async t => {
   const { ctx, store, ws } = await setup(t, ['A','B']);
   const final = await drive(ctx, fresh());

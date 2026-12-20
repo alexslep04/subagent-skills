@@ -122,7 +122,7 @@ Scope entries are literal repository-relative paths or directories, not globs. E
 
 Agents can write in ordinary language. The extension uses **native tool actions**, not the wording of replies, to record decisions. Use tool-capable models. Setup recommendations use `suggest_models` and Markdown preparation uses `submit_plan`. Both proposals are validated before user approval. No additional model is called to reformat replies. Manual setup and structured plan imports remain available without these calls.
 
-Workers, revisions and fallbacks need no success action. The controller checks the Pi lifecycle and model identity, inspects the Git diff, and runs approved checks. Reviewers use `approve_task`, `request_changes` or `report_blocker` as their last tool action. Only one successful decision from the assigned reviewer on the checked snapshot counts. A worker can also signal `report_blocker` with a short, non-sensitive explanation, but cannot approve work. These private tools are not installed in the supervising session.
+Workers, revisions and fallbacks need no success action. The controller checks the Pi lifecycle and model identity, inspects the Git diff, and runs approved checks. Reviewers use `approve_task`, `request_changes`, `request_evidence` or `report_blocker` as their last tool action. Only one successful decision from the assigned reviewer on the checked snapshot counts. A worker can also signal `report_blocker` with a short, non-sensitive explanation, but cannot approve work. These private tools are not installed in the supervising session.
 
 ### Execution modes
 
@@ -160,6 +160,12 @@ For a previous “Worker changed unapproved paths” block, leave the worktree a
 After repairing the environment, use `/orchestrate resume` to confirm rerunning the approved checks on the unchanged snapshot. This also works on older runs where a failed task check exhausted implementation attempts. A verification-only retry does not grant extra attempts. Success still requires the usual review. Changed work, review rejection and uncertain process cleanup cannot use this shortcut.
 
 **Worker blockers:** Inspect the workspace shown by `/orchestrate status --details` and resolve the concern first. Older runs do not retain the original explanation. For unchanged, in-scope edits with approved checks, use `/orchestrate resume` → **Retry verification only** and confirm separately. Cancel if unsure. Failed verification stops without a worker retry. Success returns to normal independent review and execution. Reviewer blockers cannot be cleared this way.
+
+**Verification evidence:** Successful approved checks can attach bounded test counts and named passes to the reviewed snapshot. Only recognized runner formats and simple identifiers are retained; raw output, arbitrary test descriptions and worker claims are not proof. A missing name is not a failed test. Reviewers still inspect the implementation and test assertions.
+
+When only a named result is missing, reviewers use `request_evidence` with a bare test identifier. The controller repeats the approved checks once on the unchanged snapshot, without changing command arguments or spending a worker attempt. Only a successful check set reporting that exact name goes back for independent review. Missing results, repeated requests and failed refreshes pause rather than demanding edits. Code and test defects still require `request_changes`.
+
+For older exhausted no-progress runs, `/orchestrate resume` may offer **Refresh named evidence and review** when the saved reviewer explicitly requested proof for one recognizable test and stated no edits were needed. Confirm only after inspecting the finding. The snapshot, permissions and attempt limits must still match; this does not approve the task.
 
 **Reviewer blockers:** Reviewers use `request_changes` for actionable defects and missing tests. When access, missing context or a human decision prevents safe review, `report_blocker` requires a brief non-sensitive reason. Status shows a sanitized line; legacy checkpoints cannot recover the original explanation.
 

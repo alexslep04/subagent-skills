@@ -51,7 +51,7 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
       })) throw new SessionError('Exact Pi model unavailable in the child session. Check credentials and provider settings.');
 
   const worker = key.stage === 'implement';
-  const tools = worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls','approve_task','request_changes','report_blocker'];
+  const tools = worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls','approve_task','request_changes','request_evidence','report_blocker'];
   const extension = worker ? './worker-blocker.ts' : './review-tools.ts';
   common.push('--extension',fileURLToPath(new URL(extension,import.meta.url)));
   const argv = [...common, '--mode', 'json', '--provider', model.provider, '--model', model.id,
@@ -59,7 +59,7 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
     ...(tools.length ? ['--tools', tools.join(',')] : ['--no-tools'])];
   const stdin = `${job.prompt}\nIgnore any template reporting format. ` + (worker
     ? 'If blocked or missing required context, call report_blocker with a concise, non-sensitive reason and stop.'
-    : 'After inspection make exactly one final tool call: approve_task if all criteria are met, request_changes for actionable defects or missing tests, or report_blocker only when review is impossible. Give a short, non-sensitive reason naming the missing prerequisite and how to resolve it.');
+    : 'After inspection make exactly one final tool call: approve_task if all criteria are met, request_evidence for missing proof of a named test when no edits are needed (once per snapshot), request_changes for actionable defects or missing tests, or report_blocker only when review is impossible. Give a short, non-sensitive reason naming the missing prerequisite and how to resolve it.');
   const stream = new PassThrough();
   const invalid = new AbortController();
   const result = readResult(stream, key, model).catch((error: unknown) => { invalid.abort(); return { error }; });

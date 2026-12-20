@@ -1,3 +1,4 @@
+import { testIdentifier } from './evidence.ts';
 import { safeDetail } from './diagnostics.ts';
 
 export const legacyReviewerBlocker='Reviewer reported a blocker.';
@@ -12,6 +13,7 @@ export type AssignmentKey = {
 export type Result = { key: AssignmentKey } & (
   | { decision: 'done'; evidence: string[] }
   | { decision: 'approved' }
+  | { decision:'evidence_requested'; testName:string }
   | { decision: 'changes_requested'; feedback: string[] }
   | { decision: 'blocked'; reason: string; workerStop?:true }
 );
@@ -41,6 +43,9 @@ function decision(name: string, args: unknown, key: AssignmentKey): Result | und
   if (!object(args)) return;
   const count = Object.keys(args).length;
   if (name === 'approve_task' && !count) return {key,decision:'approved'};
+  if (name==='request_evidence' && count===1 && testIdentifier(args.testName)) {
+    return {key,decision:'evidence_requested',testName:args.testName};
+  }
   if (name === 'request_changes' && count === 1 && text(args.feedback)) {
     return {key,decision:'changes_requested',feedback:[args.feedback]};
   }
@@ -71,7 +76,7 @@ async function* events(stdout: AsyncIterable<Uint8Array>) {
 // Exactly one successful, terminal decision in this isolated session. A retry cannot
 // inherit an approval, and a failed or conflicting call cannot be repaired by prose.
 function decisions(key: AssignmentKey) {
-  const actions = new Set(['approve_task','request_changes','report_blocker']);
+  const actions = new Set(['approve_task','request_changes','request_evidence','report_blocker']);
   let pending: { id:string; name:string; result:Result } | undefined;
   let verdict: Result | undefined;
   let invalid = false;

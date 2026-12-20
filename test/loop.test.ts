@@ -35,6 +35,21 @@ function advance(s: State, step: Step) {
 }
 const run = (s: State, ...steps: Step[]) => steps.reduce(advance, s);
 
+test('final evidence requests repeat only final checks, never skip independent approval',()=>{
+  const state=run(initial({...single,finalReview:'verify'},roles),'done','pass','approved','saved','pass');
+  const action=next(state);
+  assert.ok(action.kind==='final-review');
+  const refresh=apply(state,{kind:'result',snapshot:state.snapshot,
+    result:{key:action.key,decision:'evidence_requested',testName:'testFinal'}});
+  const check=next(refresh);
+  assert.ok(check.kind==='final-check');
+  assert.deepEqual(check.checks,['integration']);
+  const checked=apply(refresh,{kind:'checked',snapshot:refresh.snapshot,id:check.id,passed:true,
+    summary:'integration passed',reports:['testFinal'],matched:true});
+  assert.equal(checked.phase,'final-review');
+  assert.equal(advance(checked,'approved').phase,'complete');
+});
+
 test('skipping checks is only valid for empty stages and still requires review',()=>{
   for (const checks of [[],['unit']]) {
     const state=advance(initial({...single,tasks:[{...task('A'),checks}]},roles),'done');
@@ -42,7 +57,13 @@ test('skipping checks is only valid for empty stages and still requires review',
     assert.ok(effect.kind==='check');
     const result=apply(state,{kind:'skipped',id:effect.id,snapshot:effect.snapshot});
     assert.equal(result.phase,checks.length?'blocked':'review');
-    if (!checks.length) assert.match(result.evidence.join(' '),/not executed/i);
+    if (!checks.length) {
+      assert.match(result.evidence.join(' '),/not executed/i);
+      const review=next(result);
+      assert.ok(review.kind==='review');
+      assert.equal(apply(result,{kind:'result',snapshot:result.snapshot,
+        result:{key:review.key,decision:'evidence_requested',testName:'testNothing'}}).phase,'blocked');
+    }
   }
 });
 

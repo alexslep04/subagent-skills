@@ -29,6 +29,10 @@ test('only an executed decision binds to the controller assignment, never the wr
     assert.deepEqual(await parse(call('read')+approve+reply('## Looks good'),expected),{key:expected,decision:'approved'});
     assert.deepEqual(await parse(call('request_changes',{feedback:'修正✨\u2028line 2'})+reply(''),expected),
       {key:expected,decision:'changes_requested',feedback:['修正✨\u2028line 2']});
+    assert.deepEqual(await parse(call('request_evidence',{testName:'testBoundary'})+reply(),expected),
+      {key:expected,decision:'evidence_requested',testName:'testBoundary'});
+    await assert.rejects(parse(call('request_evidence',{testName:'test; cat file'})+reply(),expected));
+    await assert.rejects(parse(call('request_evidence',{testName:'testBoundary'})+approve+reply(),expected));
     const stopped=await parse(call('report_blocker',{reason:'Need device access. token=TOP_SECRET\nPRIVATE_LOG'})+reply('approved'),expected);
     assert.equal(stopped.decision,'blocked');
     assert.match(stopped.reason,/Reviewer reported a blocker: Need device access/);

@@ -52,7 +52,7 @@ export type Outcome =
   | { kind: 'result'; result: Result; snapshot: string; noChange?:'missing'|'existing'|'rejected' }
   | (Local & { kind: 'unavailable'; reason:string })
   | (Local & { kind: 'skipped' })
-  | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress })
+  | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress; reports?:string[]; matched?:boolean })
   | (Local & { kind: 'saved'; commit: string })
   | { kind: 'error'; reason: string };
 
@@ -69,6 +69,7 @@ export type State = {
   feedback: string[];
   previousReview?: string[];
   rejectedSnapshot?: string;
+  refresh?: {snapshot:string;testName:string};
   workerStop?: true;
   repairCheck?: true;
   evidence: string[];
@@ -80,6 +81,7 @@ function block(s: State, reason: string): State {
 }
 function schedule(s: State): State {
   delete s.rejectedSnapshot;
+  delete s.refresh;
   const completed = new Set(s.history.map(item => item.taskId));
   const tasks = s.plan.tasks;
   if (!tasks.length || new Set(tasks.map(task => task.id)).size !== tasks.length) {
@@ -162,7 +164,7 @@ export function next(s: State): Effect {
     case 'final-review':
       if (!plan.finalReview) return { kind: 'blocked', reason: 'Missing final review instructions' };
       return { kind, model: roles.reviewer, key: key('final'), instructions: plan.finalReview,
-        evidence: s.evidence, feedback: [] };
+        evidence: s.evidence, feedback: s.refresh ? ['Verify the requested test: '+s.refresh.testName] : [] };
   }
   if (!task) return { kind: 'blocked', reason: 'Missing task' };
   const taskId = task.id;
@@ -207,6 +209,14 @@ export function apply(state: State, outcome: Outcome): State {
     if (result.decision === 'approved') {
       return { ...s, phase: effect.kind === 'review' ? 'checkpoint' : 'complete' };
     }
+    if (result.decision==='evidence_requested') {
+      const final=effect.kind==='final-review';
+      if (!(final?s.plan.finalChecks:s.task!.checks).length) return block(s,'Named evidence unavailable: no approved checks');
+      if (s.refresh?.snapshot===s.snapshot) return block(s,'Named evidence already refreshed; inspect before continuing');
+      const refresh={snapshot:s.snapshot,testName:result.testName};
+      const previousReview=[...(s.previousReview??[]),'Verify the requested test: '+result.testName];
+      return {...s,refresh,previousReview,phase:final?'final-check':'check',evidence:[]};
+    }
     if (result.decision !== 'changes_requested') return block(s, 'Invalid review verdict');
     if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
     return revise({ ...s, previousReview: result.feedback, rejectedSnapshot:s.snapshot }, result.feedback, {passed:s.task!.checks.length});
@@ -217,9 +227,14 @@ export function apply(state: State, outcome: Outcome): State {
       (effect.kind === 'check' || effect.kind === 'final-check') && outcome.id === effect.id) {
     if ((outcome.kind === 'skipped') !== !effect.checks.length) return block(s,'Check outcome does not match required checks');
     const summary = outcome.kind === 'skipped' ? 'No checks configured; verification not executed' : outcome.summary;
+    const reports=outcome.kind==='checked'?outcome.reports??[]:[];
+    if (s.refresh?.snapshot===s.snapshot) {
+      if (outcome.kind!=='checked'||!outcome.passed) return block(s,'Evidence refresh failed: '+summary);
+      if (!outcome.matched) return block({...s,evidence:[...reports,summary]},'Approved checks did not report a pass for '+s.refresh.testName);
+    }
     if (effect.kind === 'final-check') {
       if (outcome.kind === 'checked' && !outcome.passed) return block(s, summary);
-      return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [summary] };
+      return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [...reports,summary] };
     }
     if (outcome.kind === 'checked' && !outcome.passed) {
       if (s.repairCheck) return block({...s,feedback:[summary]},'Verification failed after workspace repair');
@@ -228,7 +243,7 @@ export function apply(state: State, outcome: Outcome): State {
     }
     delete s.workerStop;
     delete s.repairCheck;
-    return { ...s, phase: 'review', evidence: [...s.evidence, summary] };
+    return { ...s, phase: 'review', evidence: [...s.evidence, ...reports, summary] };
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {
     const entry = { taskId: effect.taskId, snapshot: outcome.snapshot, commit: outcome.commit };

@@ -45,6 +45,7 @@ const server = createServer(async (req,res) => {
     assert.doesNotMatch(prompt,/Return one JSON|JSON response contract|attemptId/);
     assert.ok(body.tools.some(t=>t.function.name==='report_blocker'));
     assert.equal(body.tools.some(t=>t.function.name==='approve_task'),!worker);
+    assert.equal(body.tools.some(t=>t.function.name==='request_evidence'),!worker);
     if (++requests === 1) return; // Keep the first assignment pending until /pause cancels Pi.
     if (requests===2) {
       assert.ok(worker);
@@ -64,7 +65,7 @@ const server = createServer(async (req,res) => {
       reviewer = true;
       assert.ok(prompt.includes('+scripted'));
       assert.ok(prompt.includes('unit passed'));
-      assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','report_blocker'].includes(t.function.name)));
+      assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','request_evidence','report_blocker'].includes(t.function.name)));
     }
     const result = worker ? 'I wrote demo.txt. Ready for review.' : 'The change meets the requirements.';
     const fn = !worker && reviewBlocked ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device access required'})}

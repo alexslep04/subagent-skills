@@ -1,3 +1,4 @@
+import {testReader} from './evidence.ts';
 import {mkdir,mkdtemp} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {stripVTControlCharacters} from 'node:util';
@@ -8,14 +9,16 @@ import {runProcess,type ProcessHooks,type ProcessSpec} from './process.ts';
 import type {RunContext} from './run.ts';
 
 type Result =
-  | {kind:'passed'}
-  | {kind:'unavailable'|'error';reason:string}
+  | {kind:'passed';tests:ReturnType<ReturnType<typeof testReader>['finish']>;counts?:ReturnType<typeof testCounts>}
+  | {kind:'unavailable';reason:string}
+  | {kind:'error';reason:string}
   | {kind:'failed';code:number;diagnostic?:string;counts?:ReturnType<typeof testCounts>};
 type Attempt=Result | {kind:'cache';reason:string} | {kind:'toolchain';reason:string};
 
 // Each retry has separate bounded readers. Never reuse diagnostics from a
 // previous attempt, log environment values or treat output as proof of a pass.
-async function attempt(command:typeof runProcess,spec:ProcessSpec,signal:AbortSignal,hooks:ProcessHooks):Promise<Attempt> {
+async function attempt(command:typeof runProcess,spec:ProcessSpec,signal:AbortSignal,hooks:ProcessHooks,requested?:string):Promise<Attempt> {
+  const tests=testReader(requested);
   const {executable}=spec;
   const swift=swiftTest(spec);
   let issue:string|undefined,diagnostic:string|undefined;
@@ -26,6 +29,7 @@ async function attempt(command:typeof runProcess,spec:ProcessSpec,signal:AbortSi
     return (chunk:Buffer)=>{
       activity?.(chunk);
       const part=chunk.toString('utf8');
+      tests[stream](part);
       diagnostic ??= read(part);
       const text=tails[stream].slice(-512)+part;
       issue ??= toolchainIssue(executable,text);
@@ -46,13 +50,13 @@ async function attempt(command:typeof runProcess,spec:ProcessSpec,signal:AbortSi
   if (exit.state==='recovery-required') throw Error('recovery-required');
   signal.throwIfAborted();
   if (exit.state!=='exited' || exit.signal || exit.code===null) return {kind:'error',reason:'Check interrupted'};
-  if (exit.code===0) return {kind:'passed'};
+  const stdout=stripVTControlCharacters(tails.stdout),stderr=stripVTControlCharacters(tails.stderr);
+  const counts=testCounts(stdout,exit.code===0) ?? testCounts(stderr,exit.code===0);
+  if (exit.code===0) return {kind:'passed',tests:tests.finish(),counts};
   issue ??= toolchainIssue(executable,'',exit.code);
   if (issue) return {kind:'toolchain',reason:issue};
   if (cache) return {kind:'cache',reason:'Swift build cache unavailable. Inspect the scratch directory and retry verification.'};
-  const stdout=stripVTControlCharacters(tails.stdout),stderr=stripVTControlCharacters(tails.stderr);
   diagnostic ??= diagnosticReader()(stderr,true) ?? diagnosticReader()(stdout,true);
-  const counts=testCounts(stdout) ?? testCounts(stderr);
   if (swift && !counts && !diagnostic) {
     if (/XCTAssert\w* failed|Test Case .{1,300} failed|Test .{1,300} recorded an issue/i.test(stdout+'\n'+stderr)) {
       diagnostic='Swift test assertion failed';
@@ -64,7 +68,7 @@ async function attempt(command:typeof runProcess,spec:ProcessSpec,signal:AbortSi
 }
 
 export async function verify(ctx:RunContext,ws:Workspace,check:RunContext['checks'][string],before:Snapshot,
-    signal:AbortSignal,hooks:ProcessHooks):Promise<Result> {
+    signal:AbortSignal,hooks:ProcessHooks,requested?:string):Promise<Result> {
   const cwd=ws.path;
   let scratch=swiftScratch(check);
   let prepared=await prepareCheck(check,ctx.environment);
@@ -74,7 +78,7 @@ export async function verify(ctx:RunContext,ws:Workspace,check:RunContext['check
     if (!await checkPath(cwd,check)) return {kind:'error',reason:'unsafe package or project path'};
     const {executable,env,argv}=prepared;
     const spec={executable,env,cwd,argv:scratch?[...argv,'--scratch-path',scratch]:argv};
-    const result=await attempt(ctx.command ?? runProcess,spec,signal,hooks);
+    const result=await attempt(ctx.command ?? runProcess,spec,signal,hooks,requested);
     if (result.kind!=='cache' && result.kind!=='toolchain') return result;
     const stop={kind:'unavailable' as const,reason:result.reason};
     if (retry || !swiftTest(check)) return stop;

@@ -67,7 +67,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
         if (!('proposed' in proposal)) return false;
         const scratch=Object.values(config.checks).map(check=>swiftScratch(check)).filter(Boolean);
         const summary = resumeSummary(prior,proposal)+(scratch.length?'\nSwift scratch: '+scratch.join(', '):'');
-        const selection = proposal.reviewStop ? 'Retry independent review' :
+        const selection = proposal.evidenceOnly ? 'Refresh named evidence and review' : proposal.reviewStop ? 'Retry independent review' :
           proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
         const alternate='Choose another reviewer';
         const autonomous = 'Continue in autonomous mode';

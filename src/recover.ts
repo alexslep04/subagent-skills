@@ -1,3 +1,4 @@
+import {testIdentifier} from './evidence.ts';
 import { inScope, type Snapshot } from './git.ts';
 import { apply, attemptsExhausted, next, noChange, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
 import { legacyBlocker, legacyReviewerBlocker } from './protocol.ts';
@@ -6,7 +7,7 @@ import type { RecordV1 } from './store.ts';
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
 export type Observed = Inputs & { snapshot: Snapshot; scopedContent?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
-export type Recovery = { reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
+export type Recovery = { evidenceOnly?:boolean; reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
   | { kind: 'continue' | 'inspect'; reason: string; proposed: State });
 
@@ -146,6 +147,26 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
       proposed:{...state,phase:reviewStop.stage,sequence:state.sequence+1,reason:undefined}};
   }
   const modeChoice=continuationChoice(record);
+  // Never reinterpret ordinary findings as approval. Only offer an inspected
+  // legacy handoff when the rejected work and its last reservation still match.
+  if (modeChoice==='required' && record.lastResult==='no_progress' && state.task?.checks.length &&
+      state.rejectedSnapshot===state.snapshot && !state.refresh && !state.workerStop && !record.reviewBlock &&
+      !record.retryReview && record.reason===state.reason && state.previousReview?.length===1) {
+    const finding=state.previousReview[0]!;
+    const names=new Set(finding.match(/\btest(?:[A-Z_]\w*)\b/g));
+    const [testName]=names;
+    if (names.size===1 && testIdentifier(testName) && /\bno (?:code|source) changes? (?:is |are )?(?:needed|required)\b/i.test(finding) &&
+        /\b(?:proof|evidence|output|results?)\b/i.test(finding)) {
+      if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
+          (!snapshot.paths.length&&!existing) || !snapshot.paths.every(path=>inScope(path,state.task!.scope))) {
+        return {kind:'blocked',reason:'Workspace changed since the evidence request. Inspect before resuming.'};
+      }
+      return {kind:'inspect',evidenceOnly:true,invalidated:['checks','review'],
+        reason:'Confirm evidence only for '+testName+'? Repeat approved checks and independent review without granting worker attempts.',
+        proposed:{...state,phase:'check',refresh:{snapshot:state.snapshot,testName},
+          sequence:state.sequence+1,reason:undefined,evidence:[],feedback:[finding]}};
+    }
+  }
   const handoff=workerHandoff(record);
   const retry=handoff ? 'check' : retryableCheck(record) ?? (modeChoice && (record.lastResult==='checked' ? 'check' : 'implement'));
   if (retry) {
