@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { next, stallLimit, usingFallback, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
-import { continuationChoice, reviewerStop, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
+import { continuationChoice, legacyNoChange, reviewerStop, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -132,10 +132,12 @@ export function status(record: RecordV1 | null, details = false) {
       lines.push(brief(state.feedback[0],details ? 320 : 160));
     }
     lines.push('Next: Inspect the workspace and resolve the blocker, then /orchestrate resume to retry verification.');
+  } else if (legacyNoChange(record)) {
+    lines.push('Next: /orchestrate resume to inspect existing work or retry the empty attempt.');
   } else if (lastResult==='preflight' && phase==='blocked') {
     lines.push('No worker dispatched. Fix the environment, then /orchestrate resume to repeat preflight.');
   } else if (choice || retryableCheck(record)) {
-    if (lastResult==='checked' && state.feedback[0]) lines.push(brief(state.feedback[0],details ? 320 : 160));
+    if ((lastResult==='checked' || lastResult==='no_progress') && state.feedback[0]) lines.push(brief(state.feedback[0],details ? 320 : 160));
     lines.push(choice ? 'Next: /orchestrate resume to inspect continuation options.' :
       'Next: Check the environment, then /orchestrate resume to retry checks on unchanged work.');
   } else if (unapprovedPaths.length) {

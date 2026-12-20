@@ -1,10 +1,10 @@
 import { inScope, type Snapshot } from './git.ts';
-import { apply, attemptsExhausted, next, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
+import { apply, attemptsExhausted, next, noChange, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
 import { legacyBlocker, legacyReviewerBlocker } from './protocol.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
-export type Observed = Inputs & { snapshot: Snapshot; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
+export type Observed = Inputs & { snapshot: Snapshot; scopedContent?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
 export type Recovery = { reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
@@ -62,7 +62,7 @@ export function continuationChoice(record:RecordV1) {
   const stalled=state.autonomy && state.autonomy.stalls>=stallLimit && state.reason===stalledReason;
   if (!stalled && !(attemptsExhausted(state) && state.reason==='Implementation attempts exhausted')) return;
   if (lastResult==='checked' && state.task.checks.length) return 'optional';
-  if (lastResult==='changes_requested' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) return 'required';
+  if ((lastResult==='changes_requested' || lastResult==='no_progress') && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) return 'required';
 }
 
 // A terminal blocker is not a failed session or a change request. Only the
@@ -83,6 +83,16 @@ export function reviewerStop(record:RecordV1):RecordV1['reviewBlock'] {
       state.reason?.startsWith('Reviewer reported a blocker: ')) return reviewBlock;
 }
 
+export function legacyNoChange(record:RecordV1) {
+  const {state}=record;
+  return !!state.task && record.phase==='blocked' && state.phase==='blocked' &&
+    record.lastResult==='error' && state.reason==='Worker finished with no changes to review.' &&
+    record.reason===state.reason && !record.intent && !record.child && !record.cleanupUnverified &&
+    !record.recovered && !record.unapprovedPaths?.length && !record.retryReview && !record.reviewBlock &&
+    !state.workerStop && !state.repairCheck &&
+    record.reservations.includes(state.plan.runId+':'+(state.sequence-1));
+}
+
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
 export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const { state, intent } = record;
@@ -96,6 +106,23 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   if (actual.sourceFingerprint !== state.plan.sourceFingerprint ||
       JSON.stringify(actual.instructions) !== JSON.stringify(state.plan.instructions)) {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
+  }
+  const cleanTask=!snapshot.paths.length && snapshot.head===snapshot.base && snapshot.tree===snapshot.headTree;
+  const existing=cleanTask && actual.scopedContent===true;
+  if (legacyNoChange(record)) {
+    if (!cleanTask || snapshot.head!==record.head || snapshot.tree!==state.snapshot ||
+        actual.changed?.length || actual.scopedContent===undefined) {
+      return {kind:'blocked',reason:'Cannot recover no-change attempt on a changed or unverified workspace.'};
+    }
+    // The old controller already advanced sequence and reserved the last
+    // attempt. Account for it once, only if this proposal is confirmed.
+    const proposed=noChange({...state,reason:undefined},existing?'existing':'missing');
+    if (proposed.phase==='blocked') {
+      return {kind:'inspect',modeChoice:'required',reason:'The empty attempt exhausted the budget. Authorize more implementation work?',
+        proposed:{...proposed,phase:'implement',reason:undefined}};
+    }
+    return {kind:'inspect',reason:existing?'Verify existing in-scope work and require independent review?':
+      'No implementation found. Count the empty attempt and retry with corrective feedback?',proposed};
   }
   // No worker was reserved. Resume only the original assignment; run the
   // preflight again before dispatch, even on an empty initial task tree.
@@ -111,7 +138,7 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const reviewStop=reviewerStop(record);
   if (reviewStop) {
     if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
-        (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope))))) {
+        (state.task && ((!snapshot.paths.length && !existing) || !snapshot.paths.every(path=>inScope(path,state.task!.scope))))) {
       return {kind:'blocked',reason:'Workspace changed since verification. Cannot retry the blocked review.'};
     }
     const reason=state.reason===legacyReviewerBlocker?'Original reviewer explanation unavailable (legacy run).':state.reason!;
@@ -125,7 +152,9 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length) {
       return {kind:'blocked',reason:'Workspace changed since the failed check. Restore the unchanged snapshot before retrying.'};
     }
-    if (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
+    const emptyRetry=cleanTask && retry==='implement' && record.lastResult==='no_progress';
+    if (state.task && ((!snapshot.paths.length && !emptyRetry && (!existing || handoff)) ||
+        !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
       return {kind:'blocked',reason:'Cannot retry checks outside the approved task scope'};
     }
     if (handoff) {
@@ -134,7 +163,8 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
         invalidated:['checks','review'],proposed:{...state,workerStop:true,phase:'check',
           sequence:state.sequence+1,reason:undefined,evidence:[]}};
     }
-    const reason=retry==='implement' ? 'Revise the unchanged work using the outstanding review feedback?' :
+    const reason=record.lastResult==='no_progress' ? 'No progress. Authorize additional attempts with corrective feedback?' :
+      retry==='implement' ? 'Revise the unchanged work using the outstanding review feedback?' :
       'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted by verification alone. Required review still applies.';
     return {kind:'inspect',reason,modeChoice,
       proposed:{...state,phase:retry,sequence:state.sequence+1,reason:undefined,evidence:[]}};
@@ -204,6 +234,9 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     if (!task || !changed.every(path => inScope(path, task.scope)) ||
         state.history.some(item => impact.includes(item.taskId))) {
       return { ...details, kind: 'blocked', reason: `Reconcile changes to ${impact.join(', ')} before proceeding` };
+    }
+    if ((!snapshot.paths.length && !existing) || snapshot.tree===state.rejectedSnapshot) {
+      return {...details,kind:'blocked',reason:'Edits removed the work or restored a rejected snapshot. Inspect before resuming.'};
     }
     const proposed: State = { ...state, phase: 'check', sequence: state.sequence + 1,
       snapshot: snapshot.tree, evidence: [], reason: undefined };

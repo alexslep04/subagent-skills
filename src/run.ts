@@ -2,7 +2,7 @@ import { prepareCheck } from './checks.ts';
 import type { swiftEnvironment } from './swift-environment.ts';
 import { verify } from './verification.ts';
 import { createHash } from 'node:crypto';
-import { changedPaths, checkpoint, DiffLimitError, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
+import { changedPaths, checkpoint, DiffLimitError, hasScopedContent, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Binding, type Job } from './pi.ts';
 import { SessionError } from './protocol.ts';
@@ -71,7 +71,11 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     'Use the supplied JSON context and inline workspace diff in place of template placeholders and diff files.',
     'The controller owns checks, commits and delegation. Never commit, push, merge, or dispatch agents.',
     'For local Swift tests use a platform-specific --scratch-path under the package .build directory. Never use the workspace root or share Linux and Windows output.',
-    action.instructions, JSON.stringify(context), 'Workspace diff:', before.diff,
+    action.instructions,
+    ...(!before.paths.length && action.kind!=='implement' ? [
+      'No diff. Inspect the existing tracked files within scope against every acceptance criterion. Request changes for missing work; passing checks alone are not approval.',
+    ] : []),
+    JSON.stringify(context), 'Workspace diff:', before.diff,
   ].join('\n');
   const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
   return { kind: 'result', result, snapshot: before.tree };
@@ -97,7 +101,9 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<(RecordV1
   const process = prior.child ? await processStatus(prior.child.pid) :
     prior.phase === 'running' && prior.intent && prior.intent.kind !== 'checkpoint' ? 'unknown' : 'clear';
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
-  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
+  const scopedContent=prior.state.task && !snapshot.paths.length
+    ? await hasScopedContent(prior.ws,snapshot.tree,prior.state.task.scope) : undefined;
+  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed, scopedContent });
   if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
   const alternates=proposal.reviewStop && proposal.reviewStop.count>=2
     ? alternateReviewers(prior.state.roles,ctx.resume.reviewers ?? []) : [];
@@ -184,11 +190,16 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
         reservations: 'key' in action ? [...record.reservations, id] : record.reservations });
       let outcome: Outcome;
       let after: Snapshot;
+      let scopedContent=false;
       try {
         outcome = await execute(ctx, record, action, before, signal, {
           onSpawn: child => save({ child }), onStdout: ctx.onActivity, onStderr: ctx.onActivity,
         });
         after = await inspect(ws, baseline,false);
+        if (action.kind==='implement' && outcome.kind==='result' &&
+            outcome.result.decision==='done' && !after.paths.length) {
+          scopedContent=await hasScopedContent(ws,after.tree,state.task!.scope);
+        }
       } catch (error) {
         const uncertain = error instanceof Error && error.message.includes('recovery-required');
         if (uncertain || action.kind === 'checkpoint' || signal.aborted) {
@@ -208,8 +219,13 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
         if (outside.length) {
           unapprovedPaths = outside;
           outcome = { kind: 'error', reason: 'Worker changed unapproved paths' };
-        } else if (outcome.result.decision === 'done' && !after.paths.length) {
-          outcome = { kind: 'error', reason: 'Worker finished with no changes to review.' };
+        } else if (outcome.result.decision==='done' && !after.paths.length &&
+            (after.head!==before.head || after.head!==baseline || after.tree!==after.headTree)) {
+          outcome={kind:'error',reason:'Unexpected Git head for unchanged work; inspect manually.'};
+        } else if (outcome.result.decision==='done' && after.tree===state.rejectedSnapshot) {
+          outcome={...outcome,snapshot:after.tree,noChange:'rejected'};
+        } else if (outcome.result.decision==='done' && !after.paths.length) {
+          outcome={...outcome,snapshot:after.tree,noChange:scopedContent?'existing':'missing'};
         } else {
           const result = outcome.result.decision === 'done'
             ? { ...outcome.result, evidence: [`Git: ${after.paths.length} changed path(s) in task scope`] }
@@ -228,7 +244,8 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
           outcome.kind==='result' && outcome.result.decision==='blocked' && updated.reason===outcome.result.reason
           ? {stage:action.kind,count:(record.reviewBlock?.count ?? 0)+1,reviewer:action.model} : undefined,
         retryReview: outcome.kind === 'error' && (action.kind === 'review' || action.kind === 'final-review') ? action.kind : undefined,
-        lastResult: outcome.kind === 'result' ? outcome.result.decision : outcome.kind });
+        lastResult: outcome.kind!=='result' ? outcome.kind :
+          outcome.noChange==='missing' || outcome.noChange==='rejected' ? 'no_progress' : outcome.result.decision });
     }
   } finally { await ctx.store.release(lease); }
 }

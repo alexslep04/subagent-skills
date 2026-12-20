@@ -49,7 +49,7 @@ export type Effect =
   | { kind: 'blocked'; reason: string }
   | { kind: 'complete' };
 export type Outcome =
-  | { kind: 'result'; result: Result; snapshot: string }
+  | { kind: 'result'; result: Result; snapshot: string; noChange?:'missing'|'existing'|'rejected' }
   | (Local & { kind: 'unavailable'; reason:string })
   | (Local & { kind: 'skipped' })
   | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress })
@@ -68,6 +68,7 @@ export type State = {
   autonomy?: Autonomy;
   feedback: string[];
   previousReview?: string[];
+  rejectedSnapshot?: string;
   workerStop?: true;
   repairCheck?: true;
   evidence: string[];
@@ -78,6 +79,7 @@ function block(s: State, reason: string): State {
   return { ...s, phase: 'blocked', reason };
 }
 function schedule(s: State): State {
+  delete s.rejectedSnapshot;
   const completed = new Set(s.history.map(item => item.taskId));
   const tasks = s.plan.tasks;
   if (!tasks.length || new Set(tasks.map(task => task.id)).size !== tasks.length) {
@@ -136,6 +138,17 @@ export function revise(s: State, feedback: string[], progress:Progress={passed:0
   return { ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };
 }
 
+// The caller already consumed the worker reservation. Reuse the same
+// revision limits and preserve outstanding findings without stacking hints.
+export function noChange(s:State,kind:'missing'|'existing'|'rejected'):State {
+  if (kind==='existing') return {...s,phase:'check',evidence:['Git: no task diff; inspect existing in-scope files.']};
+  const hint=kind==='rejected'
+    ? 'No changes addressed the outstanding review. Use the editing tools to implement the requested fixes within scope.'
+    : 'No changes to review and no existing implementation found in scope. Use the editing tools to implement the task, not just describe it.';
+  const feedback=[hint,...(kind==='rejected'?s.previousReview ?? []:s.feedback).filter(item=>item!==hint)];
+  return revise({...s,evidence:[]},feedback);
+}
+
 export function next(s: State): Effect {
   const { phase: kind, plan, roles, snapshot, task } = s;
   const id = `${plan.runId}:${s.sequence}`;
@@ -188,6 +201,7 @@ export function apply(state: State, outcome: Outcome): State {
     }
     if (effect.kind === 'implement') {
       if (result.decision !== 'done') return block(s, 'Invalid worker verdict');
+      if (outcome.noChange) return noChange({...s,snapshot:outcome.snapshot},outcome.noChange);
       return { ...s, phase: 'check', snapshot: outcome.snapshot, evidence: result.evidence };
     }
     if (result.decision === 'approved') {
@@ -195,7 +209,7 @@ export function apply(state: State, outcome: Outcome): State {
     }
     if (result.decision !== 'changes_requested') return block(s, 'Invalid review verdict');
     if (effect.kind === 'final-review') return block({ ...s, feedback: result.feedback }, 'Final review findings');
-    return revise({ ...s, previousReview: result.feedback }, result.feedback, {passed:s.task!.checks.length});
+    return revise({ ...s, previousReview: result.feedback, rejectedSnapshot:s.snapshot }, result.feedback, {passed:s.task!.checks.length});
   }
   if (outcome.kind === 'unavailable' && (effect.kind === 'check' || effect.kind === 'final-check') &&
       effect.id === outcome.id && effect.checks.length) return block(s,outcome.reason);

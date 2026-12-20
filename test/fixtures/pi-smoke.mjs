@@ -46,6 +46,14 @@ const server = createServer(async (req,res) => {
     assert.ok(body.tools.some(t=>t.function.name==='report_blocker'));
     assert.equal(body.tools.some(t=>t.function.name==='approve_task'),!worker);
     if (++requests === 1) return; // Keep the first assignment pending until /pause cancels Pi.
+    if (requests===2) {
+      assert.ok(worker);
+      return respond(res,{role:'assistant',content:'Done.'},false); // No write, not a blocker.
+    }
+    if (requests===3) {
+      assert.ok(worker);
+      assert.match(prompt,/no changes.*editing tools/i);
+    }
     if (stages.at(-1) !== key.stage) stages.push(key.stage);
     if (key.stage === 'final') {
       assert.ok(prompt.includes('+scripted'));
@@ -139,6 +147,7 @@ try {
   await command('pause','pause');
   await until(()=>notes.some(n=>n.startsWith('paused')));
   await command('resume','resume');
+  await until(()=>requests>=3);
   if (omitDecision) {
     await until(()=>notes.some(n=>n.startsWith('blocked')));
     assert.match(notes.at(-1),/without a decision tool call/);

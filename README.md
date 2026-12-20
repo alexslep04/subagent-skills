@@ -122,7 +122,7 @@ Scope entries are literal repository-relative paths or directories, not globs. E
 
 Agents can write in ordinary language. The extension uses **native tool actions**, not the wording of replies, to record decisions. Use tool-capable models. Setup recommendations use `suggest_models` and Markdown preparation uses `submit_plan`. Both proposals are validated before user approval. No additional model is called to reformat replies. Manual setup and structured plan imports remain available without these calls.
 
-Workers, revisions and fallbacks need no success action. The controller checks the Pi lifecycle and model identity, inspects the Git diff, and runs approved checks. No task diff means there is nothing to review. Reviewers use `approve_task`, `request_changes` or `report_blocker` as their last tool action. Only one successful decision from the assigned reviewer on the checked snapshot counts. A worker can also signal `report_blocker` with a short, non-sensitive explanation, but cannot approve work. These private tools are not installed in the supervising session.
+Workers, revisions and fallbacks need no success action. The controller checks the Pi lifecycle and model identity, inspects the Git diff, and runs approved checks. Reviewers use `approve_task`, `request_changes` or `report_blocker` as their last tool action. Only one successful decision from the assigned reviewer on the checked snapshot counts. A worker can also signal `report_blocker` with a short, non-sensitive explanation, but cannot approve work. These private tools are not installed in the supervising session.
 
 ### Execution modes
 
@@ -135,7 +135,13 @@ Progress means passing more of the task's ordered checks, or fewer failures at t
 
 For an unchanged bounded run exhausted by a failed check or an autonomous run stalled on checks, use `/orchestrate resume`. **Retry verification only** keeps the original limit and stall count. Success still requires independent review; neither another failed check nor a rejected review grants more implementation attempts. **Continue in autonomous mode** requires confirmation and authorizes additional revisions for this run only. An exhausted review instead resumes with the requested changes; there is no check-only shortcut. Project defaults, approved models, fallback permission and check policy do not change.
 
-A fresh read-only reviewer checks the actual diff after checks pass. Each approved snapshot gets a local checkpoint; final checks and any required branch review follow. `complete` means ready for your inspection, not merged. Review the branch and handle any push, merge and worktree cleanup yourself.
+**No changes:** A settled worker that leaves no task diff is not automatically blocked. Without nonempty regular tracked files in scope (excluding Git housekeeping files), the attempt counts as no progress. The controller supplies corrective feedback and follows the same retry, stall and authorized fallback limits. Repeating a rejected tree sends the findings back for revision, not another chance at approval. An explicit blocker still stops immediately.
+
+Existing files are candidates, not proof of completion. The controller runs the approved task checks and requires the independent reviewer to inspect the existing implementation against the acceptance criteria. With no configured checks, the review receives an explicit verification-not-executed notice. A no-diff approval records the existing commit without creating an empty one. Final verification still applies.
+
+For older runs stopped with “Worker finished with no changes to review”, use `/orchestrate resume` on the unchanged workspace. Inspect the proposal before confirming. The empty attempt is counted once, not replayed. Additional attempts beyond the original limit require explicit authorization.
+
+A fresh read-only reviewer checks the actual work after checks pass. Each approved snapshot gets a local checkpoint; final checks and any required branch review follow. `complete` means ready for your inspection, not merged. Review the branch and handle any push, merge and worktree cleanup yourself.
 
 **A worktree is not a sandbox.** Workers have shell and file tools. They and your checks can access files, credentials and the network with your OS permissions. Reviewers get read, grep, find and ls; read access is not confined to the checkout. Plans, instructions, source, diffs and evidence can reach selected providers. Never include secrets in settings, commands or plans. Pi's agent directory contains `subagent-skills/models.json` and repository-specific settings, approvals and current/previous checkpoints under `subagent-skills/runs/`. Protect this directory; it can contain sensitive project data.
 

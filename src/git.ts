@@ -90,6 +90,19 @@ export function inScope(path: string, scope: string[]) {
   return scope.some(entry => entry !== '' && (entry === path || path.startsWith(entry.replace(/\/$/, '') + '/')));
 }
 
+// A clean diff is ambiguous. Look at the exact Git tree, never ignored files,
+// directories, gitlinks, symlinks or worker claims. This is only a candidate
+// for inspection: verification and an independent reviewer still decide.
+export async function hasScopedContent(ws:Workspace,tree:string,scope:string[]) {
+  if (!scope.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) return false;
+  const entries=await git(ws.path,['ls-tree','-r','-l','-z',tree,'--',...scope.map(p=>p.replace(/\/$/,''))]);
+  return entries.split('\0').some(entry=>{
+    if (!/^100(?:644|755) blob [a-f0-9]+ +[1-9]\d*\t/.test(entry)) return false;
+    const file=entry.slice(entry.indexOf('\t')+1);
+    return inScope(file,scope) && !/(?:^|\/)\.(?:gitignore|gitkeep|gitattributes)$/.test(file);
+  });
+}
+
 export async function changedPaths(ws: Workspace, oldTree: string, newTree: string): Promise<string[]> {
   if (![oldTree, newTree].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw Error('Invalid snapshot ID');
   const names = await git(ws.path, ['diff','--no-renames','--no-ext-diff','--no-textconv','--name-only','-z',oldTree,newTree,'--']);

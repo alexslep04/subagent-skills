@@ -46,17 +46,193 @@ test('two real tasks: failed check, review rejection, revision, two Git checkpoi
   await assert.rejects(drive(ctx, fresh()), /existing/i);
 });
 
-test('a settled worker without a task diff cannot advance; an explicit blocker takes precedence',async t=>{
-  for (const blocked of [false,true]) {
-    const {ctx,ws}=await setup(t);
-    const stopped=await drive({...ctx,agent:async job=>{
-      if (blocked) await writeFile(join(ws.path,'B.txt'),'partial');
-      return blocked ? {key:job.key,decision:'blocked',reason:'Worker reported a blocker'} : {key:job.key,decision:'done',evidence:[]};
-    },command:async()=>{throw Error('Unexpected check');}},fresh());
+test('empty scope retries with corrective feedback and escalates only within the authorized budget',async t=>{
+  for (const autonomous of [false,true]) {
+    const {ctx,state,store}=await setup(t);
+    state.roles={...state.roles,fallback:{...model,id:'backup'},fallbackEnabled:true};
+    if (autonomous) state.autonomy={stalls:0,fallback:false};
+    const calls:string[]=[],prompts:string[]=[];
+    let checks=0;
+    ctx.agent=async job=>{
+      calls.push(job.model.id);
+      prompts.push(job.prompt);
+      return {key:job.key,decision:'done',evidence:['already implemented']};
+    };
+    ctx.command=async()=>{checks++;return {state:'exited',code:0,signal:null};};
+    const stopped=await drive(ctx,fresh());
+    const saved=(await store.read())!;
+    assert.deepEqual(calls,['agent','agent','agent',...(autonomous?['backup','backup','backup']:['backup'])]);
+    for(const prompt of prompts.slice(1)) {
+      assert.match(prompt,/no changes/i);
+      assert.match(prompt,/editing tools/i);
+      assert.doesNotMatch(prompt,/already implemented/);
+    }
+    assert.equal(checks,0);
     assert.equal(stopped.phase,'blocked');
-    assert.match(stopped.reason!,blocked ? /reported a blocker/ : /no changes/i);
+    assert.equal(stopped.attempt,calls.length);
     assert.equal(stopped.history.length,0);
+    if (autonomous) assert.equal(stopped.autonomy?.stalls,3);
+    assert.equal(saved.lastResult,'no_progress');
+    assert.equal(new Set(saved.reservations).size,calls.length);
+    assert.match(status(saved),/no changes.*resume/is);
+    const snapshot=await inspect(saved.ws,saved.head);
+    const proposal=reconcile(saved,{...resume,process:'clear',snapshot});
+    assert.equal(proposal.modeChoice,'required');
+    assert.ok('proposed' in proposal && proposal.proposed.phase==='implement');
   }
+});
+
+test('explicit blocker takes precedence over no progress',async t=>{
+  const {ctx,store}=await setup(t);
+  const stopped=await drive({...ctx,agent:async job=>({key:job.key,decision:'blocked',reason:'Worker reported a blocker'})},fresh());
+  assert.equal(stopped.phase,'blocked');
+  assert.match(stopped.reason!,/reported a blocker/);
+  assert.equal((await store.read())!.reservations.length,1);
+});
+
+test('unchanged existing work runs checks and independent review without an empty commit',async t=>{
+  const {ctx,ws,state,store}=await setup(t,['base']);
+  const events:string[]=[],reviews:string[]=[];
+  ctx.command=async()=>{events.push('check');return {state:'exited',code:0,signal:null};};
+  ctx.agent=async job=>{
+    events.push(job.key.stage);
+    if(job.key.stage==='implement') return {key:job.key,decision:'done',evidence:['invented']};
+    reviews.push(job.prompt);
+    return {key:job.key,decision:'approved'};
+  };
+  const done=await drive(ctx,fresh());
+  assert.equal(done.phase,'complete');
+  assert.deepEqual(events,['implement','check','review','check','final']);
+  assert.match(reviews[0]!,/inspect.*existing/i);
+  assert.match(reviews[0]!,/unit passed/);
+  assert.doesNotMatch(reviews[0]!,/invented/);
+  assert.equal(done.history[0]?.commit,ws.baseline);
+  assert.equal(done.history[0]?.snapshot,state.plan.baseline);
+  assert.equal(await git(ws.path,'rev-parse','HEAD'),ws.baseline);
+  assert.deepEqual((await store.read())!.touched.base,[]);
+});
+
+test('unchanged failed checks return findings and a rejected tree cannot be approved by repeating a no-op',async t=>{
+  const {ctx,ws}=await setup(t,['base']);
+  const prompts:string[]=[];
+  let checks=0,reviews=0;
+  ctx.command=async()=>({state:'exited',code:++checks===1?1:0,signal:null});
+  ctx.agent=async job=>{
+    if(job.key.stage==='implement'){
+      prompts.push(job.prompt);
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    if(++reviews===1)return {key:job.key,decision:'changes_requested',feedback:['fix validation']};
+    return {key:job.key,decision:'approved'};
+  };
+  const stopped=await drive(ctx,fresh());
+  assert.equal(stopped.phase,'blocked');
+  assert.equal(prompts.length,3);
+  assert.match(prompts[1]!,/unit failed/);
+  assert.match(prompts[2]!,/fix validation/);
+  assert.equal(reviews,1);
+  assert.equal(await git(ws.path,'rev-parse','HEAD'),ws.baseline);
+});
+
+test('a real implementation after an empty response can complete without an intervention',async t=>{
+  const {ctx,ws}=await setup(t);
+  let workers=0;
+  ctx.agent=async job=>{
+    if(job.key.stage!=='implement') return {key:job.key,decision:'approved'};
+    if(++workers===2) await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async()=>({state:'exited',code:0,signal:null});
+  const done=await drive(ctx,fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(workers,2);
+  assert.notEqual(done.history[0]!.commit,ws.baseline);
+});
+
+test('removing all partial work during a pause cannot send an empty scope straight to review',async t=>{
+  const {state,ws}=await setup(t);
+  await writeFile(join(ws.path,'B.txt'),'partial');
+  const prior=await inspect(ws,ws.baseline);
+  await (await import('node:fs/promises')).unlink(join(ws.path,'B.txt'));
+  const record:RecordV1={version:1,ws,head:ws.baseline,phase:'paused',reservations:[],touched:{},
+    state:{...state,phase:'check',snapshot:prior.tree}};
+  const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline),changed:['B.txt'],scopedContent:false};
+  const result=reconcile(record,actual);
+  assert.ok(!('proposed' in result) || result.proposed.phase==='implement');
+});
+
+test('legacy no-change recovery counts the reservation once, refuses drift and does not dispatch on cancellation',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  await drive(ctx,AbortSignal.abort());
+  const reason='Worker finished with no changes to review.';
+  const legacy:RecordV1={...(await store.read())!,reason,phase:'blocked',lastResult:'error',reservations:['demo:1'],
+    state:{...state,phase:'blocked',reason,sequence:2,autonomy:{fallback:false,stalls:0}}};
+  const lease=await store.claim();
+  try {await store.save(lease,legacy);} finally {await store.release(lease);}
+  const saved=(await store.read())!;
+  assert.match(status(saved),/resume/);
+  const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline),scopedContent:false};
+  const next=reconcile(saved,actual);
+  assert.partialDeepStrictEqual(next,{kind:'inspect',proposed:{phase:'implement',attempt:2,autonomy:{stalls:1}}});
+  const exhausted=reconcile({...saved,state:{...saved.state,autonomy:{fallback:true,stalls:2}}},actual);
+  assert.equal(exhausted.modeChoice,'required');
+  for(const patch of [{lastResult:'blocked'},{reservations:[]},{child:{pid:1,startedAt:1}},{unapprovedPaths:['x']},
+    {cleanupUnverified:true},{recovered:true},{intent:{id:'demo:1',kind:'implement',tree:'x',head:'y'}}]){
+    assert.equal(reconcile({...saved,...patch},actual).kind,'blocked');
+  }
+  assert.equal(reconcile(saved,{...actual,sourceFingerprint:'changed'}).kind,'reprepare');
+  assert.equal(reconcile(saved,{...actual,process:'unknown'}).kind,'blocked');
+  for(const patch of [{tree:'new'},{head:'new'},{paths:['other']}]){
+    assert.equal(reconcile(saved,{...actual,snapshot:{...actual.snapshot,...patch}}).kind,'blocked');
+  }
+  let workers=0;
+  ctx.agent=async job=>{
+    if(job.key.stage!=='implement')return {key:job.key,decision:'approved'};
+    workers++;
+    assert.match(job.prompt,/editing tools/);
+    await writeFile(join(ws.path,'B.txt'),'done');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async()=>({state:'exited',code:0,signal:null});
+  const retry={...ctx,start:undefined,resume};
+  await drive({...retry,resume:{...resume,confirm:async()=>false}},fresh());
+  assert.deepEqual(await store.read(),saved);
+  assert.equal(workers,0);
+  const done=await drive(retry,fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(workers,1);
+  assert.deepEqual((await store.read())!.reservations.slice(0,2),['demo:1','demo:2']);
+});
+
+test('legacy existing work can recover unavailable checks and a blocked review without a new worker',async t=>{
+  const {ctx,state,store,ws}=await setup(t,['base']);
+  await drive(ctx,AbortSignal.abort());
+  const reason='Worker finished with no changes to review.';
+  const saved:RecordV1={...(await store.read())!,phase:'blocked',lastResult:'error',reason,reservations:['demo:1'],
+    state:{...state,phase:'blocked',reason,sequence:2}};
+  const lease=await store.claim();
+  try {await store.save(lease,saved);} finally {await store.release(lease);}
+  let checks=0;
+  const stages:string[]=[];
+  ctx.command=async()=>{
+    if(++checks===1)throw Object.assign(Error('missing'),{syscall:'spawn test',code:'ENOENT'});
+    return {state:'exited',code:0,signal:null};
+  };
+  ctx.agent=async job=>{
+    stages.push(job.key.stage);
+    if(stages.length===1)return {key:job.key,decision:'blocked',reason:'Reviewer reported a blocker: Need context'};
+    return {key:job.key,decision:'approved'};
+  };
+  const retry={...ctx,start:undefined,resume};
+  assert.equal((await drive(retry,fresh())).phase,'blocked');
+  assert.equal((await store.read())!.lastResult,'unavailable');
+  assert.equal((await drive(retry,fresh())).phase,'blocked');
+  assert.equal((await store.read())!.reviewBlock?.count,1);
+  const done=await drive(retry,fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(done.history[0]?.commit,ws.baseline);
+  assert.equal(checks,3);
+  assert.deepEqual(stages,['review','review','final']);
 });
 
 test('aborted before spawn, missing checks, unavailable executables and quota errors never auto-retry', async t => {

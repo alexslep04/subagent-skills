@@ -11,6 +11,22 @@ async function fixture(t: TestContext) {
   return openWorkspace(f.root, 'first-run');
 }
 
+test('scoped content uses only nonempty regular Git blobs, not metadata, links or ignored output',async t=>{
+  const {hasScopedContent}=await import('../src/git.ts');
+  const ws=await fixture(t);
+  await mkdir(join(ws.path,'code'));
+  await writeFile(join(ws.path,'.gitignore'),'code/build/\n');
+  await mkdir(join(ws.path,'code/build'));
+  await writeFile(join(ws.path,'code/build/out'),'artifact');
+  await writeFile(join(ws.path,'code/empty'),'');
+  let snapshot=await inspect(ws,ws.baseline);
+  assert.equal(await hasScopedContent(ws,snapshot.tree,['code/','.gitignore']),false);
+  await writeFile(join(ws.path,'code/main.txt'),'implementation');
+  snapshot=await inspect(ws,ws.baseline);
+  assert.equal(await hasScopedContent(ws,snapshot.tree,['code/']),true);
+  assert.equal(await hasScopedContent(ws,snapshot.tree,['code/main']),false);
+});
+
 test('oversized diff never hides path violations or produces partial review input',async t=>{
   const ws=await fixture(t);
   await writeFile(join(ws.path,'huge.txt'),'x'.repeat(17*1024*1024));
