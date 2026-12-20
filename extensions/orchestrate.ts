@@ -3,7 +3,7 @@ import { resolvePlanContext } from '../src/plan-context.ts';
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { discoverChecks, readyCheck, swiftScratch } from '../src/checks.ts';
+import { discoverChecks, prepareCheck, swiftScratch } from '../src/checks.ts';
 import { git, openWorkspace, startingPoint } from '../src/git.ts';
 import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
 import { initial, type State } from '../src/loop.ts';
@@ -147,7 +147,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   const required = new Set([...plan.tasks.flatMap(task=>task.checks), ...plan.finalChecks]);
   const blockers: string[] = [];
   for (const id of required) {
-    const {blocker} = readyCheck(config.checks[id]!);
+    const {blocker} = await prepareCheck(config.checks[id]!);
     if (blocker) blockers.push(id+': '+blocker);
   }
   const warning = blockers.length ? '\nExecution blocked:\n'+blockers.join('\n') : '';

@@ -1,3 +1,5 @@
+import { stripVTControlCharacters } from 'node:util';
+import { swiftEnvironment } from './swift-environment.ts';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import { accessSync, constants, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -47,18 +49,19 @@ export function testCounts(text:string) {
   if (Number.isSafeInteger(total) && failed>0 && failed<=total) return {total,failed};
 }
 
-// Only recognize tool startup diagnostics. Compiler errors, assertions and
-// unknown nonzero exits remain implementation failures. Never return log text.
+// Only recognize tool startup diagnostics here. The verifier separately
+// handles compiler errors, assertions and unexplained exits. Never echo logs.
 export function toolchainIssue(executable:string, output:string, exitCode?:number):string | undefined {
   const tool = executable.split(/[\\/]/).at(-1)!.toLowerCase().replace(/\.exe$/,'');
+  output=stripVTControlCharacters(output);
   // Windows STATUS_DLL_NOT_FOUND may be returned by Swift itself or
   // reported by SwiftPM when it launches the test executable.
   if (tool==='swift' && (exitCode===3221225781 || exitCode===-1073741515 ||
       /\b(?:exit code|exit status|signal code)[: ]+(?:0xc0000135|3221225781|-1073741515)\b/i.test(output))) {
-    return 'Swift runtime DLL missing. Check the Windows runtime and PATH, then restart Pi from a fresh terminal.';
+    return 'Swift runtime DLL missing. Check the Windows runtime and PATH, then resume.';
   }
   if (tool==='swift' && /error: unable to load standard library for target|Missing or empty JSON output from manifest compilation|error while loading shared libraries: libswift/i.test(output)) {
-    return 'Swift toolchain unavailable. Check SDKROOT and PATH, then restart Pi from a fresh terminal.';
+    return 'Swift toolchain unavailable. Check SDKROOT and PATH, then resume.';
   }
   if (tool==='xcodebuild' && /invalid active developer path|requires Xcode, but active developer directory|SDK "iphonesimulator" cannot be located/i.test(output)) {
     return 'Xcode toolchain unavailable. Check the active developer directory and simulator SDK.';
@@ -88,7 +91,13 @@ export function readyCheck({executable,argv}: Check, host: Host = {
 const relative = (path: string) => path.split('/').every(part => /^[\w][\w.-]*$/.test(part) && !part.endsWith('.'));
 const swift = (path = ''): Check => ({ executable:'swift', argv:path ? ['test','--package-path',path] : ['test'] });
 
-function swiftTest(check:Check) {
+export async function prepareCheck(check:Check,environment=swiftEnvironment) {
+  const {executable,env,blocker}=await environment(check.executable);
+  const ready=readyCheck({...check,executable});
+  return {executable,env,argv:ready.argv,blocker:blocker ?? ready.blocker};
+}
+
+export function swiftTest(check:Check) {
   return /(?:^|[\\/])swift(?:\.exe)?$/i.test(check.executable) && check.argv[0]==='test';
 }
 

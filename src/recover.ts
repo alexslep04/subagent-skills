@@ -60,7 +60,7 @@ export function continuationChoice(record:RecordV1) {
       record.child || record.cleanupUnverified || record.recovered || record.unapprovedPaths?.length) return;
   const stalled=state.autonomy && state.autonomy.stalls>=stallLimit && state.reason===stalledReason;
   if (!stalled && !(attemptsExhausted(state) && state.reason==='Implementation attempts exhausted')) return;
-  if (lastResult==='checked' && state.task.checks.length) return stalled ? 'required' : 'optional';
+  if (lastResult==='checked' && state.task.checks.length) return 'optional';
   if (lastResult==='changes_requested' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) return 'required';
 }
 
@@ -77,6 +77,17 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   if (actual.sourceFingerprint !== state.plan.sourceFingerprint ||
       JSON.stringify(actual.instructions) !== JSON.stringify(state.plan.instructions)) {
     return { kind: 'reprepare', reason: 'Plan or selected instructions changed' };
+  }
+  // No worker was reserved. Resume only the original assignment; run the
+  // preflight again before dispatch, even on an empty initial task tree.
+  if (record.lastResult==='preflight' && record.phase==='blocked' && state.phase==='blocked' &&
+      state.task && !record.child && !intent && !record.unapprovedPaths?.length) {
+    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
+        !snapshot.paths.every(path=>inScope(path,state.task!.scope))) {
+      return {kind:'blocked',reason:'Workspace changed since preflight. Inspect before continuing.'};
+    }
+    return {kind:'inspect',reason:'Recheck the environment and dispatch the pending worker only if ready?',
+      proposed:{...state,phase:'implement',reason:undefined}};
   }
   const modeChoice=continuationChoice(record);
   const handoff=workerHandoff(record);

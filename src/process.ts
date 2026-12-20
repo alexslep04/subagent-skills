@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
-export type ProcessSpec = { executable: string; argv: string[]; cwd: string; stdin?: string };
+export type ProcessSpec = { executable: string; argv: string[]; cwd: string; env?: NodeJS.ProcessEnv; stdin?: string };
 export type ProcessHooks = {
   onSpawn?: (identity: { pid: number; startedAt: number }) => void | Promise<void>;
   onStdout?: (chunk: Buffer) => void;
@@ -86,7 +86,7 @@ export async function runProcess(spec: ProcessSpec, signal: AbortSignal, hooks: 
   signal.throwIfAborted();
   const startedAt = Date.now();
   const child = spawn(spec.executable, spec.argv, {
-    cwd: spec.cwd, windowsHide: true, shell: false, detached: !windows, stdio: 'pipe',
+    cwd: spec.cwd, env: spec.env, windowsHide: true, shell: false, detached: !windows, stdio: 'pipe',
   });
   const roots = new Set<number>();
   let stopping: Promise<boolean> | undefined;

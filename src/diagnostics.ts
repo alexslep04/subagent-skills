@@ -31,6 +31,8 @@ export function checkDiagnostic(raw:string):string | undefined {
     if (/\b(?:XCTAssert|XCTFail|threw error|failed -)/i.test(source[2]!)) return safeDetail(source[1]+': test failure');
     return safeDetail(source[1]+': '+(compilerMessage(source[2]!) ?? 'compiler error'));
   }
+  if (/^error: could not find Package\.swift\b/i.test(line)) return 'Missing Package.swift';
+  if (/^error: no tests found\b/i.test(line)) return 'No Swift tests found';
   if (/^error: .*invalid manifest\b/i.test(line)) return 'Invalid Swift package manifest';
   const test=/^(?:Test Case '([\w.]+)' failed|FAILED (?:\S*\/)?([\w.-]+(?:::\w+)+))/.exec(line);
   if (test) return 'Failed test: '+safeDetail(test[1] ?? test[2]!);

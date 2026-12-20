@@ -123,6 +123,8 @@ export function status(record: RecordV1 | null, details = false) {
       lines.push(brief(state.feedback[0],details ? 320 : 160));
     }
     lines.push('Next: Inspect the workspace and resolve the blocker, then /orchestrate resume to retry verification.');
+  } else if (lastResult==='preflight' && phase==='blocked') {
+    lines.push('No worker dispatched. Fix the environment, then /orchestrate resume to repeat preflight.');
   } else if (choice || retryableCheck(record)) {
     if (lastResult==='checked' && state.feedback[0]) lines.push(brief(state.feedback[0],details ? 320 : 160));
     lines.push(choice ? 'Next: /orchestrate resume to inspect continuation options.' :

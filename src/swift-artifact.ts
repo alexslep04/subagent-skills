@@ -26,7 +26,13 @@ export async function swiftTestDuplicate(root:string, path:string):Promise<boole
       '<key>CFBundlePackageType</key><string>BNDL</string></dict></plist>';
     if (xml!==expected) return false;
 
-    for (const subdir of [['.build','pi-'+process.platform,'out','Products'],['.build','out','Products']]) {
+    const build=join(dir,'.build');
+    if (!(await lstat(build)).isDirectory()) return false;
+    const prefix='pi-'+process.platform;
+    const scratch=(await readdir(build)).filter(name=>name.startsWith(prefix+'-') &&
+      /^[a-zA-Z0-9]{6}$/.test(name.slice(prefix.length+1)));
+    for (const folder of [prefix,'',...scratch]) {
+      const subdir=folder ? ['.build',folder,'out','Products'] : ['.build','out','Products'];
       let products=dir;
       let valid=true;
       for (const part of subdir) {

@@ -82,6 +82,8 @@ test('check diagnostics identify failures without exposing absolute paths, fixtu
   assert.equal(checkDiagnostic('/home/private/Core.swift:32:9: error: cannot find type Room in scope'),
     'Core.swift:32:9: cannot find type Room in scope');
   assert.equal(checkDiagnostic('error: Invalid manifest (compiled with: ["PRIVATE"])'),'Invalid Swift package manifest');
+  assert.equal(checkDiagnostic('error: Could not find Package.swift in this directory or any of its parent directories.'),'Missing Package.swift');
+  assert.equal(checkDiagnostic('error: no tests found; create a target in the Tests directory'),'No Swift tests found');
   assert.equal(checkDiagnostic('PRIVATE_CHECK_OUTPUT'),undefined);
   assert.equal(checkDiagnostic('error: PRIVATE_CHECK_OUTPUT'),undefined);
   assert.equal(checkDiagnostic('error: process terminated with status 3221225781'),undefined);

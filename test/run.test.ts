@@ -158,6 +158,132 @@ test('an oversized out-of-scope build blocks before a diff and permits only unch
   }
 });
 
+test('preflight pauses without reserving a worker and rechecks the same assignment on resume',async t=>{
+  const {ctx,store,state,ws}=await setup(t);
+  state.autonomy={fallback:false,stalls:2,best:{passed:0}};
+  let missing=true,workers=0;
+  ctx.environment=async executable=>({executable,blocker:missing?'SDKROOT unavailable':undefined});
+  ctx.agent=async job=>{
+    if(job.key.stage==='implement'){
+      workers++;
+      await writeFile(join(ws.path,'B.txt'),'work');
+    }
+    return job.key.stage==='implement'?{key:job.key,decision:'done',evidence:[]}:{key:job.key,decision:'approved'};
+  };
+  ctx.command=async()=>({state:'exited',code:0,signal:null});
+  const stopped=await drive(ctx,fresh());
+  assert.match(stopped.reason!,/SDKROOT/);
+  assert.equal(workers,0);
+  assert.deepEqual(stopped.autonomy,state.autonomy);
+  assert.equal(stopped.attempt,1);
+  const record=(await store.read())!;
+  assert.deepEqual(record.reservations,[]);
+  assert.equal(record.lastResult,'preflight');
+  const retry={...ctx,start:undefined,resume};
+  assert.equal((await drive(retry,fresh())).phase,'blocked');
+  missing=false;
+  assert.equal((await drive(retry,fresh())).phase,'complete');
+  assert.equal(workers,1);
+});
+
+test('SDK repair retries only the Swift subprocess without scoring a stall or recording environment values',async t=>{
+  const {ctx,store,state,ws}=await setup(t);
+  state.autonomy={fallback:false,stalls:2};
+  let workers=0,checks=0;
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  ctx.environment=async executable=>({executable,env:{SDKROOT:checks?'PRIVATE_REPAIRED':'PRIVATE_STALE'}});
+  ctx.agent=async job=>{
+    workers++;
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  const roots:string[]=[];
+  ctx.command=async(spec,_signal,hooks)=>{
+    roots.push(spec.env?.SDKROOT??'');
+    checks++;
+    hooks.onStderr?.(Buffer.from('\x1b[31merror:\x1b[0m unable to load standard library for target\n'));
+    return {state:'exited',code:1,signal:null};
+  };
+  const stopped=await drive(ctx,fresh());
+  assert.deepEqual(roots,['PRIVATE_STALE','PRIVATE_REPAIRED']);
+  assert.equal(workers,1);
+  assert.equal(stopped.attempt,1);
+  assert.deepEqual(stopped.autonomy,state.autonomy);
+  assert.equal((await store.read())!.lastResult,'unavailable');
+  assert.doesNotMatch(JSON.stringify(await store.read()),/PRIVATE_/);
+});
+
+test('Swift cache corruption retries once in new scratch, without deleting old files or starting another worker',async t=>{
+  const {ctx,store,state,ws}=await setup(t);
+  state.autonomy={stalls:2,fallback:false};
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  const paths:string[]=[];
+  const {mkdir}=await import('node:fs/promises');
+  const old='.build/pi-'+process.platform;
+  await mkdir(join(ws.path,old),{recursive:true});
+  await writeFile(join(ws.path,old,'keep'),'previous build');
+  await git(ws.path,'config','core.excludesFile',join(store.dir,'excludes'));
+  await writeFile(join(store.dir,'excludes'),'.build/\n');
+  ctx.agent=async job=>{
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async(spec,_signal,hooks)=>{
+    paths.push(spec.argv.at(-1)!);
+    hooks.onStderr?.(Buffer.from('error: unable to open build database: database disk image is malformed\n'));
+    return {state:'exited',code:1,signal:null};
+  };
+  const blocked=await drive(ctx,fresh());
+  assert.equal(paths.length,2);
+  assert.equal(paths[0],old);
+  assert.ok(paths[1]!.startsWith(old+'-'));
+  assert.equal(await readFile(join(ws.path,old,'keep'),'utf8'),'previous build');
+  assert.equal((await store.read())!.lastResult,'unavailable');
+  assert.match(blocked.reason!,/cache/i);
+  assert.deepEqual(blocked.autonomy,state.autonomy);
+});
+
+test('a failed check cannot change sources and trigger an automatic cache retry',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  let calls=0;
+  ctx.agent=async job=>{
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async(_spec,_signal,hooks)=>{
+    calls++;
+    await writeFile(join(ws.path,'B.txt'),'unexpected');
+    hooks.onStderr?.(Buffer.from('error: build.db: database is locked\n'));
+    return {state:'exited',code:1,signal:null};
+  };
+  await drive(ctx,fresh());
+  assert.equal(calls,1);
+  assert.equal((await store.read())!.phase,'interrupted');
+});
+
+test('unexplained Swift exit cannot exhaust the worker, but a real compiler error still reaches the next worker',async t=>{
+  const {ctx,store,state,ws}=await setup(t);
+  state.autonomy={fallback:false,stalls:0};
+  ctx.checks.unit={executable:'./swift',argv:['test']};
+  let checks=0;
+  const prompts:string[]=[];
+  ctx.agent=async job=>{
+    prompts.push(job.prompt);
+    await writeFile(join(ws.path,'B.txt'),'work');
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async(_spec,_signal,hooks)=>{
+    if(!checks++)hooks.onStderr?.(Buffer.from('Core.swift:7:3: error: cannot find type Room in scope\n'));
+    return {state:'exited',code:1,signal:null};
+  };
+  const result=await drive(ctx,fresh());
+  assert.equal(result.attempt,2);
+  assert.equal(result.autonomy?.stalls,1);
+  assert.match(prompts[1]!,/Core.swift:7:3/);
+  assert.equal((await store.read())!.lastResult,'unavailable');
+});
+
 test('broken Swift SDK stops before spending a revision and never stores raw diagnostics',async t=>{
   const {ctx,ws,store}=await setup(t);
   let workers=0;
@@ -319,6 +445,34 @@ test('exhausted run can explicitly switch to autonomous fallback after recheckin
   assert.equal(done.phase,'complete');
   assert.ok(done.autonomy);
   assert.deepEqual(events,['implement:backup','check','check','implement:backup','check','review:agent','check','final:agent']);
+});
+
+test('stalled verification only cannot grant a revision even on improved checks or rejected review',async t=>{
+  const {ctx,state,store,ws}=await setup(t);
+  state.autonomy={stalls:2,fallback:false,best:{passed:0}};
+  const calls:string[]=[];
+  ctx.agent=async job=>{
+    calls.push(job.key.stage);
+    if(job.key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'work');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    return {key:job.key,decision:'changes_requested',feedback:['revise']};
+  };
+  let fail=true;
+  ctx.command=async()=>({state:'exited',code:fail?1:0,signal:null});
+  const stalled=await drive(ctx,fresh());
+  assert.equal(stalled.autonomy?.stalls,3);
+  const prior=(await store.read())!;
+  const actual:Observed={...resume,snapshot:await inspect(ws,ws.baseline),process:'clear'};
+  assert.equal(reconcile(prior,actual).modeChoice,'optional');
+  const retry={...ctx,start:undefined,resume};
+  assert.deepEqual((await drive(retry,fresh())).autonomy,stalled.autonomy);
+  fail=false;
+  const rejected=await drive(retry,fresh());
+  assert.equal(rejected.phase,'blocked');
+  assert.deepEqual(calls,['implement','review']);
+  assert.equal(reconcile((await store.read())!,actual).modeChoice,'required');
 });
 
 test('autonomous interruption consumes a stall and an exhausted review requires explicit opt-in',async t=>{

@@ -1,5 +1,6 @@
-import { diagnosticReader } from './diagnostics.ts';
-import { checkPath, readyCheck, swiftScratch, testCounts, toolchainIssue } from './checks.ts';
+import { prepareCheck } from './checks.ts';
+import type { swiftEnvironment } from './swift-environment.ts';
+import { verify } from './verification.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, DiffLimitError, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
@@ -18,6 +19,7 @@ export type RunContext = {
   checks: Record<string, Pick<ProcessSpec, 'executable' | 'argv'>>;
   agent?: typeof launch;
   command?: typeof runProcess;
+  environment?: typeof swiftEnvironment;
 };
 type Action = Exclude<Effect, { kind: 'complete' | 'blocked' }>;
 const base = (state: State, ws: Workspace) => state.history.at(-1)?.commit ?? ws.baseline;
@@ -37,57 +39,17 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     for (const name of action.checks) {
       const check = ctx.checks[name];
       if (!Object.hasOwn(ctx.checks, name) || !check) return { kind: 'error', reason: 'Unapproved check' };
-      if (!await checkPath(cwd,check)) return {kind:'error',reason:name+': unsafe package or project path'};
-      const ready=readyCheck(check);
-      const scratch=swiftScratch(check);
-      const argv=scratch ? [...ready.argv,'--scratch-path',scratch] : ready.argv;
-      const blocker=ready.blocker;
-      const unavailable = (reason:string):Outcome => ({
-        kind:'unavailable',id:action.id,snapshot:before.tree,reason:name+': '+reason,
-      });
-      if (blocker) return unavailable(blocker);
-      const {executable}=check;
-      let issue:string | undefined;
-      let diagnostic:string | undefined;
-      const readers={stdout:diagnosticReader(),stderr:diagnosticReader()};
-      const tails={stdout:'',stderr:''};
-      function watch(stream:keyof typeof tails, activity?: (chunk:Buffer)=>void) {
-        let tail='';
-        return (chunk:Buffer)=>{
-          activity?.(chunk);
-          if (issue) return;
-          const part=chunk.toString('utf8');
-          diagnostic ??= readers[stream](part);
-          const text=tail+part;
-          issue=toolchainIssue(executable,text);
-          tail=text.slice(-160);
-          tails[stream]=(tails[stream]+part).slice(-8192);
-        };
+      const result=await verify(ctx,ws,check,before,signal,hooks);
+      if (result.kind==='error') return {kind:'error',reason:name+': '+result.reason};
+      if (result.kind==='unavailable') {
+        return {kind:'unavailable',id:action.id,snapshot:before.tree,reason:name+': '+result.reason};
       }
-      let exit;
-      try {
-        exit = await (ctx.command ?? runProcess)({ executable, argv, cwd }, signal, {
-          ...hooks, onStdout:watch('stdout',hooks.onStdout), onStderr:watch('stderr',hooks.onStderr),
-        });
-      } catch (error) {
-        const {syscall,code}=error as NodeJS.ErrnoException;
-        if (!signal.aborted && syscall?.startsWith('spawn ') && (code==='ENOENT' || code==='EACCES')) {
-          return unavailable('Cannot launch the approved executable. Check its installation and permissions.');
-        }
-        throw error;
-      }
-      if (exit.state === 'recovery-required') throw Error('recovery-required');
-      signal.throwIfAborted();
-      if (exit.state !== 'exited' || exit.signal || exit.code === null) return { kind: 'error', reason: 'Check interrupted' };
-      if (exit.code !== 0) {
-        issue ??= toolchainIssue(executable,'',exit.code);
-        if (issue) return unavailable(issue);
-        diagnostic ??= readers.stderr('',true) ?? readers.stdout('',true);
-        const counts=testCounts(tails.stdout) ?? testCounts(tails.stderr);
+      if (result.kind==='failed') {
+        const {counts,diagnostic,code}=result;
         const detail=counts ? `; ${counts.failed}/${counts.total} tests failed` : '';
         return { kind: 'checked', id: action.id, snapshot: before.tree, passed:false,
           progress:{passed:evidence.length,...counts},
-          summary:`${name} failed (exit ${exit.code})${detail}; ${diagnostic || 'reproduce with the approved check'}` };
+          summary:`${name} failed (exit ${code})${detail}; ${diagnostic || 'reproduce with the approved check'}` };
       }
       evidence.push(`${name} passed`);
     }
@@ -169,6 +131,19 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       if (before.head !== record.head || before.tree !== state.snapshot) {
         await save({ phase: 'interrupted', reason: 'Workspace changed between stages' });
         return state;
+      }
+      if (action.kind==='implement') {
+        // A preflight is not a worker assignment or a verification result.
+        // Never reserve the assignment until all of its host tools are ready.
+        for (const name of state.task!.checks) {
+          const check=Object.hasOwn(ctx.checks,name) && ctx.checks[name];
+          const blocker=check ? (await prepareCheck(check,ctx.environment)).blocker : 'Unapproved check';
+          if (!blocker) continue;
+          const reason=name+': '+blocker;
+          const stopped={...state,phase:'blocked' as const,reason};
+          await save({phase:'blocked',state:stopped,reason,lastResult:'preflight'});
+          return stopped;
+        }
       }
       if ('key' in action) {
         try { before.diff=await reviewDiff(ws,before); }

@@ -119,6 +119,9 @@ function measure(current:Autonomy, result:Progress):Autonomy {
 }
 
 export function revise(s: State, feedback: string[], progress:Progress={passed:0}): State {
+  // Verification-only recovery keeps the original exhausted budget, even
+  // if a check improves or the independent reviewer requests a revision.
+  if (s.autonomy && s.autonomy.stalls>=stallLimit) return block({...s,feedback},stalledReason);
   if (attemptsExhausted(s)) return block({ ...s, feedback }, 'Implementation attempts exhausted');
   if (s.autonomy) {
     let autonomy=measure(s.autonomy,progress);
