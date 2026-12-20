@@ -2,12 +2,13 @@ import { prepareCheck } from './checks.ts';
 import type { swiftEnvironment } from './swift-environment.ts';
 import { verify } from './verification.ts';
 import { createHash } from 'node:crypto';
-import { changedPaths, checkpoint, DiffLimitError, hasScopedContent, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
+import { changedPaths, checkpoint, DiffLimitError, git, hasScopedContent, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Binding, type Job } from './pi.ts';
 import { SessionError } from './protocol.ts';
 import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
-import { reconcile, type Inputs, type Recovery } from './recover.ts';
+import { quarantineInterrupted } from './quarantine.ts';
+import { interruptedWorker, reconcile, type Inputs, type Recovery } from './recover.ts';
 import type { RecordV1, Store } from './store.ts';
 
 export type RunContext = {
@@ -16,6 +17,8 @@ export type RunContext = {
   onActivity?: () => void;
   resume?: Inputs & {
     reviewers?: Binding[];
+    quarantine?:(paths:string[])=>Promise<boolean>;
+    quarantined?:(dir:string)=>void;
     confirm: (proposal: Recovery & { diff?: string; alternates?: Binding[] }) =>
       Promise<boolean | 'autonomous' | {reviewer:Binding}>;
   };
@@ -100,7 +103,7 @@ function alternateReviewers(roles:State['roles'],catalog:Binding[]) {
     model && model.provider===candidate.provider && model.id===candidate.id));
 }
 
-async function loadRun(ctx: RunContext, policyDigest: string): Promise<(RecordV1 & {alternate?:Binding}) | null> {
+async function loadRun(ctx: RunContext, policyDigest: string, signal:AbortSignal): Promise<(RecordV1 & {alternate?:Binding}) | null> {
   const prior = await ctx.store.read();
   if (ctx.start) {
     const { state } = ctx.start;
@@ -117,8 +120,22 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<(RecordV1
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
   const scopedContent=prior.state.task && !snapshot.paths.length
     ? await hasScopedContent(prior.ws,snapshot.tree,prior.state.task.scope) : undefined;
-  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed, scopedContent });
-  if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
+  const newPathsOnly=interruptedWorker(prior) && changed.length>0 && changed.length<=32 &&
+    changed.every(p=>p.length<=240 && prior.state.task!.scope.includes(p)) &&
+    !await git(prior.ws.path,['ls-tree',prior.head,'--',...changed]);
+  const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed, scopedContent, newPathsOnly });
+  if (!('proposed' in proposal)) {
+    if (proposal.kind==='blocked' && proposal.changed?.length && ctx.resume.quarantine && process==='clear') {
+      const result=await quarantineInterrupted(ctx.store,prior,snapshot,changed,ctx.resume.quarantine,signal);
+      if (result===false) return null;
+      if (result) {
+        ctx.resume.quarantined?.(result);
+        // Re-read everything under the same lease. Moving files never grants execution.
+        return loadRun({...ctx,resume:{...ctx.resume,quarantine:undefined}},policyDigest,signal);
+      }
+    }
+    throw Object.assign(Error(proposal.reason), { recovery: proposal });
+  }
   const alternates=proposal.reviewStop && proposal.reviewStop.count>=2
     ? alternateReviewers(prior.state.roles,ctx.resume.reviewers ?? []) : [];
   const choice=await ctx.resume.confirm({ ...proposal, alternates:[...alternates],
@@ -148,7 +165,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
   const lease = await ctx.store.claim();
   try {
     const policy = createHash('sha256').update(JSON.stringify([ctx.resources,ctx.checks])).digest('hex');
-    const loaded = await loadRun(ctx, policy);
+    const loaded = await loadRun(ctx, policy,signal);
     if (!loaded) return (await ctx.store.read())!.state;
     // Never persist an alternate authorization. It is valid for just the
     // next approved review, not a restart, another task or the final review.
@@ -157,6 +174,13 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
     async function save(patch: Partial<RecordV1>) {
       record = { ...record, ...patch };
       await ctx.store.save(lease, record);
+    }
+    let lastActivity=0;
+    function activity() {
+      ctx.onActivity?.();
+      if (!record.child || Date.now()-lastActivity<30_000) return;
+      lastActivity=Date.now();
+      void ctx.store.activity?.(lease,record).catch(()=>{});
     }
     await save({});
     while (true) {
@@ -207,7 +231,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       let scopedContent=false;
       try {
         outcome = await execute(ctx, record, action, before, signal, {
-          onSpawn: child => save({ child }), onStdout: ctx.onActivity, onStderr: ctx.onActivity,
+          onSpawn: child => { lastActivity=0; return save({child}); }, onStdout:activity, onStderr:activity,
         });
         after = await inspect(ws, baseline,false);
         if (action.kind==='implement' && outcome.kind==='result' &&

@@ -12,7 +12,7 @@ import { ensureGit, requireReady } from '../src/readiness.ts';
 import { resetOptions, resetRun } from '../src/reset.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
-import { clean, deferredSummary, label, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
+import { clean, deferredSummary, label, liveStatus, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
 
 const actions = ['setup','validate','start','status','pause','resume','reset'];
 const widget = 'subagent-skills';
@@ -62,6 +62,16 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
       .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
     run.resume = { sourceFingerprint: await fingerprint(cached.path), instructions,
+      quarantine: async paths => {
+        if (!await ui.confirm('Quarantine unexpected files?',[
+          'Move only these untracked additions into private recovery storage outside the workspace:',
+          ...paths.map(clean),
+          'The saved snapshot must be restored exactly. Nothing is deleted. Execution requires a separate confirmation.',
+        ].join('\n'),{signal}) || signal.aborted) return false;
+        if (await fingerprint(cached.path)!==plan.sourceFingerprint) throw Error('Plan changed during recovery');
+        return true;
+      },
+      quarantined: dir=>ui.notify('Files preserved at '+clean(dir)+'. No assignment has started.'),
       reviewers: models(ctx).catalog.map(({provider,id,thinking})=>({provider,id,thinking})),
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
@@ -265,7 +275,7 @@ export function register(pi: ExtensionAPI, options: Options) {
       }
       const controller = new AbortController();
       try {
-        if (action === 'status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read(),arg === '--details'));
+        if (action === 'status') return ctx.ui.notify(await liveStatus(await openStore(options.data,ctx.cwd),arg === '--details'));
         if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active. Pause it first.', 'warning');
         pending = controller;
         if (action === 'setup' && !await ensureGit(ctx.cwd,ctx.ui,controller.signal)) return;

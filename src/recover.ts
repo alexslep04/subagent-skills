@@ -5,7 +5,7 @@ import { legacyBlocker, legacyReviewerBlocker } from './protocol.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
-export type Observed = Inputs & { snapshot: Snapshot; scopedContent?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
+export type Observed = Inputs & { snapshot: Snapshot; scopedContent?:boolean; newPathsOnly?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
 export type Recovery = { evidenceOnly?:boolean; reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
@@ -92,6 +92,15 @@ export function legacyNoChange(record:RecordV1) {
     !record.recovered && !record.unapprovedPaths?.length && !record.retryReview && !record.reviewBlock &&
     !state.workerStop && !state.repairCheck &&
     record.reservations.includes(state.plan.runId+':'+(state.sequence-1));
+}
+
+export function interruptedWorker(record:RecordV1) {
+  const {state,intent}=record;
+  return (record.phase==='running'||record.phase==='paused'||record.phase==='interrupted') &&
+    !record.cleanupUnverified && !record.recovered && !record.unapprovedPaths?.length &&
+    !!state.task && state.phase==='implement' && intent?.kind==='implement' &&
+    intent.head===record.head && intent.tree===state.snapshot &&
+    intent.id===state.plan.runId+':'+state.sequence && record.reservations.includes(intent.id);
 }
 
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
@@ -235,6 +244,9 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   if (intent && (effect.kind === 'blocked' || intent.kind !== effect.kind || intent.id !== ('key' in effect ? effect.key.attemptId : effect.id))) {
     return { kind: 'blocked', reason: 'Unmatched action in checkpoint' };
   }
+  if (intent?.kind==='implement' && !interruptedWorker(record)) {
+    return {kind:'blocked',reason:'Cannot verify interrupted worker reservation and snapshot.'};
+  }
   if (intent && effect.kind === 'checkpoint' && snapshot.head !== intent.head) {
     if (snapshot.parents.length !== 1 || snapshot.parents[0] !== intent.head ||
         snapshot.headTree !== effect.snapshot || snapshot.tree !== effect.snapshot) {
@@ -248,13 +260,29 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     const changed = actual.changed ?? snapshot.paths;
     const impact = affected(state.plan, changed, record.touched);
     const details = { affected: impact, changed, invalidated: ['checks', 'review'] };
-    if (!changed.length || impact === 'unknown') {
+    const task = state.task;
+    if (snapshot.head!==record.head) return {...details,kind:'blocked',reason:'Unexpected Git HEAD. Inspect before recovery.'};
+    const outside=task?changed.filter(path=>!inScope(path,task.scope)):[];
+    const preview=(paths:string[])=>paths.slice(0,3).join(', ').slice(0,240)+(paths.length>3?' …':'');
+    if (outside.length) return {...details,kind:'blocked',
+      reason:'Outside the current task scope: '+preview(outside)+'. Inspect these paths before resuming.'};
+    if (!task || !changed.length || impact==='unknown') {
       return { ...details, kind: 'blocked', reason: 'Unknown edit impact; broader verification required' };
     }
-    const task = state.task;
-    if (!task || !changed.every(path => inScope(path, task.scope)) ||
-        state.history.some(item => impact.includes(item.taskId))) {
-      return { ...details, kind: 'blocked', reason: `Reconcile changes to ${impact.join(', ')} before proceeding` };
+    const prior=state.history.filter(item=>impact.includes(item.taskId));
+    // An earlier directory declaration alone is not ownership of every future file.
+    // Never make this exception for known prior edits, missing inventories or a
+    // general manual edit. Require a reserved assignment and explicit file scope.
+    const interrupted=interruptedWorker(record);
+    const newAssignment=interrupted && actual.newPathsOnly && task.checks.length &&
+      changed.every(p=>task.scope.includes(p)) && snapshot.paths.every(p=>inScope(p,task.scope)) &&
+      prior.every(({taskId})=>{
+        const earlier=state.plan.tasks.find(t=>t.id===taskId);
+        return earlier && Object.hasOwn(record.touched,taskId) &&
+          !changed.some(p=>earlier.scope.includes(p)||record.touched[taskId]!.includes(p));
+      });
+    if (prior.length && !newAssignment) {
+      return { ...details, kind: 'blocked', reason:'Inspect changes overlapping prior work: '+preview(changed) };
     }
     if ((!snapshot.paths.length && !existing) || snapshot.tree===state.rejectedSnapshot) {
       return {...details,kind:'blocked',reason:'Edits removed the work or restored a rejected snapshot. Inspect before resuming.'};
@@ -264,7 +292,8 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     const reason = legacyEdits
       ? 'Previous worker completion was not verified. Inspect the existing work, then run fresh checks and independent review?'
       : 'Keep edits and repeat checks and review?';
-    return { ...details, kind: 'inspect', reason, proposed };
+    return { ...details, kind: 'inspect', reason:interrupted
+      ? 'Interrupted worker edits. Inspect the changes, repeat approved checks and require independent review?' : reason, proposed };
   }
   if (intent && 'key' in effect) {
     const consumed = { ...state, sequence: state.sequence + 1 };

@@ -1,4 +1,7 @@
-import { basename } from 'node:path';
+import {stat} from 'node:fs/promises';
+import {ownerStatus,lastActivity,type Store} from './store.ts';
+import {processStatus} from './process.ts';
+import { basename,join } from 'node:path';
 import { next, stallLimit, usingFallback, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
 import { continuationChoice, legacyNoChange, reviewerStop, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
@@ -103,6 +106,26 @@ export function render(state: State, events: SafeEvent[]): string[] {
   if (state.task) parts.push(attemptLabel(state));
   return [parts.filter(Boolean).join(' · '), ...events.slice(-3).map(event => `  › ${event}`)];
 }
+export async function liveStatus(store:Store,details=false,probe=processStatus) {
+  const record=await store.read();
+  if (!record) return status(null);
+  const file=join(store.dir,record.recovered?'previous.json':'current.json');
+  const stamp=await stat(file).then(s=>s.mtime.toISOString(),()=>undefined);
+  const activity=record.child?await lastActivity(store.dir,record):undefined;
+  const time=(stamp?'\nLast checkpoint: '+stamp:'')+(activity?'\nLast child activity: '+activity:'');
+  if (record.phase!=='running' && record.phase!=='ready') return status(record,details)+(details?time:'');
+  const [controller,child]=await Promise.all([ownerStatus(store.dir),
+    record.child?probe(record.child.pid):Promise.resolve('absent')]);
+  if (controller==='alive' && (child==='alive'||child==='absent')) return status(record,details)+time;
+  if (controller==='clear' && !record.cleanupUnverified &&
+      (child==='clear'||(child==='absent'&&(!record.intent||record.intent.kind==='checkpoint')))) {
+    return status({...record,phase:'interrupted',reason:'No active controller or recorded process tree.'},details)+time;
+  }
+  return 'uncertain · '+(record.state.task?clean(record.state.task.id):'final')+
+    ' · controller: '+controller+' · child tree: '+child+time+
+    '\nInspect process ownership before resuming. Do not reset or delete the workspace.';
+}
+
 export function status(record: RecordV1 | null, details = false) {
   if (!record) return 'No orchestration run. Use /orchestrate setup, then /orchestrate start.';
   const { state, ws, phase, reason, lastResult, unapprovedPaths = [] } = record;

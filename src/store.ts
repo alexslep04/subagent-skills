@@ -27,6 +27,7 @@ export type RecordV1 = {
 };
 export type Store = {
   dir: string;
+  activity?(lease:Lease,record:RecordV1):Promise<void>;
   claim(): Promise<Lease>;
   read(): Promise<RecordV1 | null>;
   save(lease: Lease, record: RecordV1): Promise<void>;
@@ -57,6 +58,36 @@ async function atomic(file: string, value: string, exclusive = false) {
   } finally { await rm(temp, { force: true }); }
 }
 
+async function owner(ownerFile:string): Promise<Lease> {
+  const text = await load(ownerFile);
+  if (text===null) throw Object.assign(Error('No repository owner'),{code:'ENOENT'});
+  try {
+    const entry = JSON.parse(text);
+    if (typeof entry.token === 'string' && /^[a-f0-9-]{36}$/.test(entry.token) &&
+        Number.isSafeInteger(entry.pid) && entry.pid > 0 && entry.host === hostname()) return entry;
+  } catch { /* Unknown ownership must not be guessed. */ }
+  throw Error('Cannot verify repository owner');
+}
+
+// Observation must never retire a lease, claim ownership or write a checkpoint.
+export async function ownerStatus(dir:string) {
+  try {
+    const lease=await owner(join(dir,'owner.json'));
+    process.kill(lease.pid,0);
+    return 'alive';
+  } catch(e) {
+    return code(e)==='ESRCH'||code(e)==='ENOENT'?'clear':'unknown';
+  }
+}
+
+export async function lastActivity(dir:string,record:RecordV1) {
+  try {
+    const marker=JSON.parse(await load(join(dir,'activity.json'))??'null');
+    if (marker?.run===record.state.plan.runId && marker.sequence===record.state.sequence &&
+        marker.started===record.child?.startedAt && Number.isSafeInteger(marker.at)) return new Date(marker.at).toISOString();
+  } catch { /* Optional telemetry never determines liveness or authorizes recovery. */ }
+}
+
 export async function openStore(userDir: string, root: string): Promise<Store> {
   const common = await commonDirectory(root);
   const dir = join(userDir, 'runs', digest(process.platform === 'win32' ? common.toLowerCase() : common));
@@ -65,17 +96,8 @@ export async function openStore(userDir: string, root: string): Promise<Store> {
   const current = join(dir, 'current.json');
   const previous = join(dir, 'previous.json');
 
-  async function owner(): Promise<Lease> {
-    const text = await load(ownerFile);
-    try {
-      const entry = JSON.parse(text ?? '');
-      if (typeof entry.token === 'string' && /^[a-f0-9-]{36}$/.test(entry.token) &&
-          Number.isSafeInteger(entry.pid) && entry.pid > 0 && entry.host === hostname()) return entry;
-    } catch { /* Unknown ownership must not be guessed. */ }
-    throw Error('Cannot verify repository owner');
-  }
   async function assertOwner(lease: Lease) {
-    const active = await owner();
+    const active = await owner(ownerFile);
     if (active.token !== lease.token || active.pid !== process.pid) throw Error('Not the repository owner');
   }
   async function claim(): Promise<Lease> {
@@ -84,14 +106,14 @@ export async function openStore(userDir: string, root: string): Promise<Store> {
     try { await acquire(); }
     catch (e) {
       if (code(e) !== 'EEXIST') throw e;
-      const old = await owner();
+      const old = await owner(ownerFile);
       try { process.kill(old.pid, 0); throw Error('Repository locked'); }
       catch (error) { if (code(error) !== 'ESRCH') throw Error('Repository locked or ownership uncertain'); }
       // Only one contender can retire this particular dead lease. Recheck before unlinking.
       const retiring = join(dir, `retiring-${old.token}`);
       await link(ownerFile, retiring);
       try {
-        if ((await owner()).token !== old.token) throw Error('Repository owner changed');
+        if ((await owner(ownerFile)).token !== old.token) throw Error('Repository owner changed');
         await unlink(ownerFile);
         await acquire();
       } finally { await unlink(retiring); }
@@ -100,6 +122,12 @@ export async function openStore(userDir: string, root: string): Promise<Store> {
   }
   return {
     dir, claim,
+    async activity(lease,record) {
+      if (!record.child) return;
+      await assertOwner(lease);
+      await atomic(join(dir,'activity.json'),JSON.stringify({run:record.state.plan.runId,
+        sequence:record.state.sequence,started:record.child.startedAt,at:Date.now()}));
+    },
     async release(lease) { await assertOwner(lease); await unlink(ownerFile); },
     async read() {
       const raw = await load(current);

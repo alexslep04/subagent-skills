@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
-import {lstat,mkdtemp,realpath,rename,rm} from 'node:fs/promises';
-import {tmpdir} from 'node:os';
+import {lstat,mkdtemp,realpath,rm} from 'node:fs/promises';
+import {moveFiles,proveRemoval} from './quarantine.ts';
 import {basename,dirname,join} from 'node:path';
 import {commonDirectory,git,inScope,inspect} from './git.ts';
 import type {RecordV1,Store} from './store.ts';
@@ -15,23 +15,6 @@ export const resetOptions={
 type Mode=keyof typeof resetOptions;
 type Result={message:string;quarantine?:string;archive?:string};
 type Confirm=(body:string)=>Promise<boolean>;
-
-async function moveFiles(from:string,to:string,names:string[]) {
-  const moved:string[]=[];
-  try {
-    for (const name of names) {
-      await rename(join(from,name),join(to,name));
-      moved.push(name);
-    }
-  } catch {
-    for (const name of moved.reverse()) {
-      // Do not overwrite anything created during recovery.
-      const exists=await lstat(join(from,name)).then(()=>true,e=>e.code!=='ENOENT');
-      if (!exists) await rename(join(to,name),join(from,name)).catch(()=>{});
-    }
-    throw Error('Move failed. Inspect original files and backup at '+to);
-  }
-}
 
 async function repairPreview(record:RecordV1) {
   const {ws,state,head}=record;
@@ -49,17 +32,7 @@ async function repairPreview(record:RecordV1) {
       await git(ws.path,['ls-tree',state.snapshot,'--',...names])) throw Error('Changed head or tracked build paths; repair refused.');
   const kept=snapshot.paths.filter(p=>!inScope(p,names));
   if (!kept.length || !kept.every(p=>inScope(p,task.scope))) throw Error('Unexpected paths remain; inspect manually.');
-  // Prove that subtracting exactly these roots restores the last known tree
-  // without touching the real index, files or saved checkpoint.
-  const dir=await mkdtemp(join(tmpdir(),'repair-index-'));
-  const index=join(dir,'index');
-  try {
-    await git(ws.path,['read-tree',snapshot.tree],index);
-    await git(ws.path,['rm','--cached','-r','-q','-f','--ignore-unmatch','--',...names],index);
-    if ((await git(ws.path,['write-tree'],index)).trim()!==state.snapshot) {
-      throw Error('Implementation differs from the saved snapshot. Inspect manually.');
-    }
-  } finally {await rm(dir,{recursive:true,force:true});}
+  await proveRemoval(record,snapshot,names);
   return {names,tree:snapshot.tree};
 }
 
@@ -77,7 +50,7 @@ export async function resetRun(store:Store,mode:Mode,confirm:Confirm):Promise<Re
       const message=mode==='archive' ? 'Archive checkpoints and cached approvals?' :
         'Permanently delete both checkpoints, cached approval and translation? This cannot be undone.';
       if (!await confirm(prefix+message+'\nKeep project settings, branches and workspace files. No new run starts automatically.')) return;
-      const names=['translation.json','approval.json','previous.json','current.json'];
+      const names=['translation.json','approval.json','activity.json','previous.json','current.json'];
       const files:string[]=[];
       for (const name of names) {
         const stat=await lstat(join(store.dir,name)).catch(e=>{if(e.code!=='ENOENT') throw e;});

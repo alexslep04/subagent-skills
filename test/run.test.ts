@@ -941,6 +941,100 @@ test('confirmed retry of a failed review uses the same checked tree, not another
   assert.equal(new Set((await store.read())!.reservations).size,4);
 });
 
+test('live status observes lease and process tree without rewriting a stale checkpoint',async t=>{
+  const {ws,state,store}=await setup(t);
+  const record:RecordV1={version:1,ws,state,phase:'running',head:ws.baseline,reservations:[],touched:{},
+    child:{pid:123,startedAt:Date.now()}};
+  const lease=await store.claim();
+  await store.save(lease,record);
+  const {liveStatus}=await import('../src/view.ts');
+  assert.match(await liveStatus(store,false,async()=>'alive'),/^running/);
+  await store.activity!(lease,record);
+  assert.match(await liveStatus(store,false,async()=>'alive'),/Last child activity: \d{4}-/);
+  await store.release(lease);
+  assert.match(await liveStatus(store,false,async()=>'clear'),/^interrupted.*Last checkpoint: \d{4}-/s);
+  for(const result of ['unknown','alive'] as const)
+    assert.match(await liveStatus(store,false,async()=>result),/^uncertain/);
+  const lock=join(store.dir,'owner.json');
+  await writeFile(lock,'{}');
+  assert.match(await liveStatus(store,false,async()=>'clear'),/^uncertain/);
+  assert.equal(JSON.stringify(await store.read()),JSON.stringify(record));
+});
+
+async function orphan(t:TestContext){
+  const {ctx,ws,state,store}=await setup(t);
+  const {createHash}=await import('node:crypto');
+  const policyDigest=createHash('sha256').update(JSON.stringify([ctx.resources,ctx.checks])).digest('hex');
+  await writeFile(join(ws.path,'B.txt'),'saved work');
+  const {tree}=await inspect(ws,ws.baseline);
+  const record:RecordV1={version:1,ws,state:{...state,snapshot:tree,rejectedSnapshot:tree},phase:'running',
+    head:ws.baseline,reservations:['demo:1'],touched:{},policyDigest,
+    intent:{kind:'implement',head:ws.baseline,tree,id:'demo:1'},child:{pid:2147483646,startedAt:Date.now()}};
+  const lease=await store.claim();
+  await store.save(lease,record);
+  await store.release(lease);
+  const file=join(ws.path,'probe.txt');
+  await writeFile(file,'private probe\r\n');
+  return {ctx:{...ctx,start:undefined},file,record,store,ws};
+}
+
+test('interrupted additions: exact path, explicit quarantine then separate resume; preserve bytes and budget',async t=>{
+  const {ctx,file,record,ws,store}=await orphan(t);
+  const snapshot=await inspect(ws,ws.baseline);
+  const p=reconcile(record,{...resume,snapshot,process:'clear',changed:['probe.txt']});
+  assert.equal(p.kind,'blocked');
+  assert.match(p.reason,/probe\.txt/);
+  let asked=0,continuations=0;
+  const again:NonNullable<RunContext['resume']>={...resume,confirm:async proposal=>{
+    assert.ok('proposed' in proposal);
+    continuations++;
+    assert.equal(proposal.proposed.attempt,2);
+    assert.equal(proposal.proposed.phase,'implement');
+    return false;
+  },quarantine:async(paths:string[])=>{
+    assert.deepEqual(paths,['probe.txt']);
+    return ++asked===2;
+  }};
+  await drive({...ctx,resume:again},fresh());
+  assert.equal(asked,1);
+  assert.equal(continuations,0);
+  assert.equal(await readFile(file,'utf8'),'private probe\r\n');
+  await drive({...ctx,resume:again},fresh());
+  assert.equal(continuations,1);
+  assert.equal((await inspect(ws,ws.baseline)).tree,record.state.snapshot);
+  const {readdir}=await import('node:fs/promises');
+  const dir=(await readdir(store.dir)).find(x=>x.startsWith('quarantine-'))!;
+  assert.equal(await readFile(join(store.dir,dir,'probe.txt'),'utf8'),'private probe\r\n');
+  assert.equal(JSON.stringify(await store.read()),JSON.stringify(record));
+});
+
+test('quarantine refuses confirmation-time changes and staged files',async t=>{
+  const {ctx,file,ws}=await orphan(t);
+  let asked=0;
+  const quarantine=async()=>{asked++;await writeFile(file,'changed');return true;};
+  await assert.rejects(drive({...ctx,resume:{...resume,quarantine}},fresh()),/changed/i);
+  assert.equal(await readFile(file,'utf8'),'changed');
+  await git(ws.path,'add','probe.txt');
+  await assert.rejects(drive({...ctx,resume:{...resume,quarantine}},fresh()),/probe\.txt/);
+  assert.equal(asked,1);
+});
+
+test('explicit current file under prior broad scope can be verified after a reserved interruption only',async t=>{
+  const {record,ws}=await orphan(t);
+  const prior={...record.state.task!,id:'A',scope:['src']};
+  const task={...prior,id:'B',scope:['src/new.ts'],dependsOn:['A']};
+  const state={...record.state,task,plan:{...record.state.plan,tasks:[prior,task]},
+    history:[{taskId:'A',commit:record.head,snapshot:record.state.snapshot}]};
+  const saved={...record,state,touched:{A:['src/old.ts']}};
+  const actual:Observed={...resume,process:'clear',newPathsOnly:true,changed:['src/new.ts'],
+    snapshot:{...await inspect(ws,ws.baseline),paths:['src/new.ts']}};
+  assert.partialDeepStrictEqual(reconcile(saved,actual),{kind:'inspect',proposed:{phase:'check',attempt:1,evidence:[]}});
+  assert.equal(reconcile(saved,{...actual,newPathsOnly:false}).kind,'blocked');
+  const explicit={...saved,state:{...state,plan:{...state.plan,tasks:[{...prior,scope:['src/new.ts']},task]}}};
+  for(const bad of [explicit,{...saved,reservations:[]},{...saved,touched:{A:['src/new.ts']}},{...saved,intent:undefined}])
+    assert.equal(reconcile(bad,actual).kind,'blocked');
+});
+
 test('interruption after reservation preserves fallback limit; live orphan and stale source block', async t => {
   const { ws, state } = await setup(t);
   const record: RecordV1 = { version: 1, ws, phase: 'running', head: ws.baseline, touched: {},
