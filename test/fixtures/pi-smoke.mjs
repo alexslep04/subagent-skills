@@ -41,11 +41,16 @@ const server = createServer(async (req,res) => {
       return respond(res,{role:'assistant',content:'Here is my proposal.',tool_calls:[{index:0,id:'proposal',type:'function',function:{name:proposal,arguments:JSON.stringify(data)}}]},true);
     }
     const worker = prompt.includes('assigned implement agent');
-    const key = {stage:worker ? 'implement' : prompt.includes('assigned final agent') ? 'final' : 'review'};
+    const architect=prompt.includes('assigned architect agent');
+    const key = {stage:architect?'architect':worker ? 'implement' : prompt.includes('assigned final agent') ? 'final' : 'review'};
     assert.doesNotMatch(prompt,/Return one JSON|JSON response contract|attemptId/);
     assert.ok(body.tools.some(t=>t.function.name==='report_blocker'));
-    assert.equal(body.tools.some(t=>t.function.name==='approve_task'),!worker);
-    assert.equal(body.tools.some(t=>t.function.name==='request_evidence'),!worker);
+    assert.equal(body.tools.some(t=>t.function.name==='approve_task'),!worker&&!architect);
+    assert.equal(body.tools.some(t=>t.function.name==='request_evidence'),!worker&&!architect);
+    if (architect) {
+      assert.match(prompt,/How to assess the interface/);
+      assert.ok(body.tools.every(t=>['read','grep','ls','find','guide_task','report_blocker'].includes(t.function.name)));
+    }
     if (++requests === 1) return; // Keep the first assignment pending until /pause cancels Pi.
     if (requests===2) {
       assert.ok(worker);
@@ -61,14 +66,19 @@ const server = createServer(async (req,res) => {
       assert.ok(!prompt.includes('"reReview":'), 'Final reviewer received unrelated task-stage templates');
     }
     const tool = !body.messages.some(m=>m.role==='tool') && !(omitDecision && !worker);
+    if(omitDecision && !worker) omitDecision=false;
     if (key.stage === 'review') {
       reviewer = true;
       assert.ok(prompt.includes('+scripted'));
       assert.ok(prompt.includes('unit passed'));
-      assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','request_evidence','report_blocker'].includes(t.function.name)));
+      assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','request_evidence','ask_architect','report_blocker'].includes(t.function.name)));
     }
     const result = worker ? 'I wrote demo.txt. Ready for review.' : 'The change meets the requirements.';
-    const fn = !worker && reviewBlocked ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device access required'})}
+    const ask=guided && key.stage==='review' && !reviewBlocked && !prompt.includes('Preserve the interface');
+    if(ask) assert.ok(body.tools.some(t=>t.function.name==='ask_architect'));
+    const fn = architect ? {name:'guide_task',arguments:JSON.stringify({message:'Preserve the interface'})}
+      : ask ? {name:'ask_architect',arguments:JSON.stringify({message:'How to assess the interface?'})}
+      : !worker && reviewBlocked ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device access required'})}
       : !worker ? {name:'approve_task',arguments:'{}'} : exerciseBlocker ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device confirmation needed'})} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
     const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_worker',type:'function',function:fn}]} : {role:'assistant',content:result};
     respond(res,delta,tool);
@@ -111,7 +121,7 @@ try {
       const response = {type:'extension_ui_response',id:e.id};
       if (e.method==='confirm') response.confirmed = true;
       else if (e.method==='editor') { failure=Error('Unexpected JSON editor'); response.cancelled=true; }
-      else if (e.method==='select') response.value=['Resume','Accept',guided ? 'Recommend' : 'Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
+      else if (e.method==='select') response.value=['Resume','Accept',guided?'Autonomous':'Bounded',guided ? 'Recommend' : 'Manual','None',method,'fixture/demo'].find(v=>e.options.includes(v)) ?? e.options[0];
       else if (e.method==='input') response.value=source;
       else continue;
       send(response);
@@ -149,22 +159,20 @@ try {
   await until(()=>notes.some(n=>n.startsWith('paused')));
   await command('resume','resume');
   await until(()=>requests>=3);
-  if (omitDecision) {
-    await until(()=>notes.some(n=>n.startsWith('blocked')));
-    assert.match(notes.at(-1),/without a decision tool call/);
-    omitDecision=false;
-    notes.length=0;
-    await command('retry','resume');
-  }
+  if (guided) await until(()=>reviewer);
   await until(()=>notes.some(n=>n.startsWith('blocked')));
   assert.match(notes.at(-1),/Reviewer reported a blocker: Device access required/);
   reviewBlocked=false;
   notes.length=0;
   await command('retry-review-blocker','resume');
+  if (guided) {
+    await until(()=>stages.includes('architect'));
+    await until(()=>stages.includes('final'));
+  }
   await until(()=>notes.some(n=>n.startsWith('complete') || n.startsWith('blocked') || n.startsWith('interrupted')));
   assert.ok(reviewer && notes.some(n=>n.startsWith('complete')));
   assert.deepEqual(submissions,guided ? ['suggest_models','submit_plan'] : []);
-  assert.deepEqual(stages,method==='plan-only'?['implement','review']:['implement','review','final']);
+  assert.deepEqual(stages,method==='plan-only'?['implement','review']:['implement','review','architect','review','final']);
   const branch = await git(f.root,'branch','--format=%(refname:short)','--list','orchestrate/*');
   assert.equal(await git(f.root,'show',`${branch}:demo.txt`),'scripted');
   assert.equal(await git(f.root,'status','--porcelain'),`?? ${filename}`);

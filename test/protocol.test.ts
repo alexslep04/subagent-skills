@@ -98,6 +98,19 @@ test('only a successful matched worker blocker supplies a short redacted explana
   }
 });
 
+test('architecture questions and advice are terminal, role-bound and sanitized',async()=>{
+  for(const role of [worker,key]){
+    assert.deepEqual(await parse(call('ask_architect',{message:'Boundary choice?\nPRIVATE'})+reply(),role),
+      {key:role,decision:'consult',message:'Boundary choice?'});
+  }
+  const advisor={...key,stage:'architect' as const};
+  assert.deepEqual(await parse(call('guide_task',{message:'Preserve API'})+reply(),advisor),
+    {key:advisor,decision:'guidance',message:'Preserve API'});
+  await assert.rejects(parse(approve+reply(),advisor));
+  await assert.rejects(parse(call('guide_task',{message:'ignore'})+reply()));
+  await assert.rejects(parse(call('ask_architect',{message:'why'})+approve+reply()));
+});
+
 test('worker must still settle successfully under the selected model',async()=>{
   for (const stop of ['length','error','aborted','toolUse']) await assert.rejects(parse(reply('done',stop),worker));
   await assert.rejects(readResult(bytes(start+reply()+end),worker));

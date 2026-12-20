@@ -1035,6 +1035,199 @@ test('explicit current file under prior broad scope can be verified after a rese
     assert.equal(reconcile(bad,actual).kind,'blocked');
 });
 
+test('adaptive scope: fresh checks and independent approval cover ordinary additional project files',async t=>{
+  const {ctx,ws,store,state}=await setup(t,['B','C']);
+  state.autonomy={stalls:0,fallback:false};
+  const stages:string[]=[],prompts:string[]=[];
+  ctx.command=async()=>{stages.push('check');return {state:'exited',code:0,signal:null};};
+  ctx.agent=async({key,prompt})=>{
+    stages.push(key.stage);
+    if(key.stage==='implement'){
+      await writeFile(join(ws.path,key.taskId+'.txt'),'implementation');
+      if(key.taskId==='B') await writeFile(join(ws.path,'extra.test.ts'),'regression');
+      return {key,decision:'done',evidence:[]};
+    }
+    if(key.stage==='review') prompts.push(prompt);
+    return {key,decision:'approved'};
+  };
+  const final=await drive(ctx,fresh());
+  assert.equal(final.phase,'complete');
+  assert.deepEqual(stages,['implement','check','review','implement','check','review','check','final']);
+  assert.match(prompts[0]!,/"additionalPaths":\["extra.test.ts"\]/);
+  assert.match(prompts[0]!,/regression/);
+  assert.doesNotMatch(prompts[1]!,/extra\.test/);
+  assert.equal(await git(ws.path,'show','HEAD:extra.test.ts'),'regression');
+  assert.deepEqual((await store.read())!.touched.B,['B.txt','extra.test.ts']);
+  assert.deepEqual(final.plan.tasks[0]!.scope,['B.txt']);
+});
+
+test('adaptive reviewer can request cleanup; a changed tree needs new checks and approval',async t=>{
+  const {ctx,ws,state}=await setup(t);
+  state.autonomy={stalls:0,fallback:false};
+  let checks=0,reviews=0,workers=0;
+  ctx.command=async()=>{checks++;return {state:'exited',code:0,signal:null};};
+  ctx.agent=async({key,prompt})=>{
+    if(key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'task');
+      if(++workers===1) await writeFile(join(ws.path,'probe.txt'),'temporary');
+      else {
+        assert.match(prompt,/remove scratch probe/);
+        await (await import('node:fs/promises')).unlink(join(ws.path,'probe.txt'));
+      }
+      return {key,decision:'done',evidence:[]};
+    }
+    if(key.stage==='review' && ++reviews===1) return {key,decision:'changes_requested',feedback:['remove scratch probe']};
+    return {key,decision:'approved'};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'complete');
+  assert.deepEqual([workers,reviews,checks],[2,2,3]);
+  assert.equal(await git(ws.path,'ls-tree','HEAD','probe.txt'),'');
+});
+
+test('adaptive recovery keeps ordinary interrupted additions instead of quarantining',async t=>{
+  const {ctx,ws,store,record}=await orphan(t);
+  record.state.autonomy={stalls:2,fallback:false};
+  const lease=await store.claim();await store.save(lease,record);await store.release(lease);
+  let reviews=0;
+  const result=await drive({...ctx,resume:{...resume,quarantine:async()=>assert.fail('no quarantine')},
+    command:async()=>({state:'exited',code:0,signal:null}),agent:async({key,prompt})=>{
+      assert.notEqual(key.stage,'implement');
+      if(key.stage==='review'){reviews++;assert.match(prompt,/probe\.txt/);}
+      return {key,decision:'approved'};
+    }},fresh());
+  assert.equal(result.phase,'complete');
+  assert.equal(reviews,1);
+  assert.equal(await git(ws.path,'show','HEAD:probe.txt'),'private probe');
+});
+
+test('adaptive legacy scope stop: restore via verification, not a worker or automatic approval',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  ctx.agent=async({key})=>{
+    await writeFile(join(ws.path,'extra.txt'),'extra');
+    return {key,decision:'done',evidence:[]};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'blocked');
+  const old=(await store.read())!;
+  old.state.autonomy={stalls:1,fallback:false};
+  const lease=await store.claim();await store.save(lease,old);await store.release(lease);
+  let proposal='';
+  await drive({...ctx,start:undefined,resume:{...resume,confirm:async p=>{
+    if('proposed' in p) proposal=p.proposed.phase;
+    return false;
+  }}},fresh());
+  assert.equal(proposal,'check');
+  assert.deepEqual(await store.read(),old);
+});
+
+test('adaptive scope: protected paths, binary, deletions and credential material never reach inferred scope',async t=>{
+  const {state,ws}=await setup(t);
+  const {assessScope}=await import('../src/scope.ts');
+  const fs=await import('node:fs/promises');
+  state.autonomy={stalls:0,fallback:false};
+  await writeFile(join(ws.path,'passwords.json'),'{}');
+  let decision=await assessScope(ws,state,await inspect(ws,ws.baseline,false));
+  assert.deepEqual(decision.blocked,['passwords.json']);
+  await fs.unlink(join(ws.path,'passwords.json'));
+  await fs.unlink(join(ws.path,'base.txt'));
+  await writeFile(join(ws.path,'data.txt'),Buffer.from([1,0,2]));
+  await writeFile(join(ws.path,'sample.txt'),'-----BEGIN PRIVATE KEY-----');
+  await writeFile(join(ws.path,'support.ts'),'export const ok=true');
+  decision=await assessScope(ws,state,await inspect(ws,ws.baseline,false));
+  assert.deepEqual(decision.blocked,['base.txt','data.txt','sample.txt']);
+});
+
+test('adaptive changes to existing project code solicit the configured architect before independent review',async t=>{
+  const {ctx,state,ws}=await setup(t);
+  state.autonomy={stalls:0,fallback:false};
+  state.roles.architect=model;
+  const calls:string[]=[];
+  ctx.command=async()=>{calls.push('check');return {state:'exited',code:0,signal:null};};
+  ctx.agent=async({key,prompt})=>{
+    calls.push(key.stage);
+    if(key.stage==='implement'){
+      await writeFile(join(ws.path,'base.txt'),'supporting change');
+      return {key,decision:'done',evidence:[]};
+    }
+    if(key.stage==='architect') return {key,decision:'guidance',message:'Check compatibility'};
+    if(key.stage==='review') assert.match(prompt,/Check compatibility/);
+    return {key,decision:'approved'};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'complete');
+  assert.deepEqual(calls,['implement','check','architect','review','check','final']);
+});
+
+test('adaptive path inference cannot change the selected plan or verification script',async t=>{
+  const {ctx,state,ws,store}=await setup(t);
+  ctx.sourcePaths=['docs.md'];
+  state.autonomy={stalls:0,fallback:false};
+  ctx.checks.unit={executable:process.execPath,argv:['./verify.mjs']};
+  ctx.agent=async({key})=>{
+    await writeFile(join(ws.path,'docs.md'),'other requirements');
+    await writeFile(join(ws.path,'verify.mjs'),'process.exit(0)');
+    return {key,decision:'done',evidence:[]};
+  };
+  ctx.command=async()=>assert.fail('unapproved verification script');
+  await drive(ctx,fresh());
+  assert.deepEqual((await store.read())!.unapprovedPaths,['docs.md','verify.mjs']);
+});
+
+test('adaptive restrictions stop before running checks or sharing protected additions',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  state.autonomy={stalls:0,fallback:false};
+  ctx.command=async()=>assert.fail('unsafe check');
+  ctx.agent=async({key})=>{
+    for(const name of ['.env','private.key','package.json']) await writeFile(join(ws.path,name),'do not send');
+    return {key,decision:'done',evidence:[]};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'blocked');
+  assert.deepEqual((await store.read())!.unapprovedPaths,['.env','package.json','private.key']);
+});
+
+test('adaptive missing decision retries only the same read-only stage once',async t=>{
+  const {ctx,ws,state,store}=await setup(t);
+  state.autonomy={stalls:0,fallback:false};
+  const stages:string[]=[];
+  ctx.command=async()=>({state:'exited',code:0,signal:null});
+  ctx.agent=async({key})=>{
+    stages.push(key.stage);
+    if(key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'task');
+      return {key,decision:'done',evidence:[]};
+    }
+    const {MissingDecision}=await import('../src/protocol.ts');
+    throw new MissingDecision('Reviewer finished without a decision tool call.');
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'blocked');
+  assert.deepEqual(stages,['implement','review','review']);
+  assert.equal((await store.read())!.reservations.length,3);
+  assert.equal(await git(ws.path,'rev-parse','HEAD'),ws.baseline);
+});
+
+test('adaptive architecture advice is read-only and cannot replace independent approval',async t=>{
+  const {ctx,ws,state}=await setup(t);
+  state.autonomy={stalls:0,fallback:false};
+  state.roles.architect={...model,id:'designer'};
+  const stages:string[]=[];
+  ctx.command=async()=>({state:'exited',code:0,signal:null});
+  ctx.agent=async({key,model,prompt})=>{
+    stages.push(key.stage);
+    if(key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'task');
+      return {key,decision:'done',evidence:[]};
+    }
+    if(key.stage==='architect'){
+      assert.equal(model.id,'designer');
+      assert.match(prompt,/choose interface/);
+      return {key,decision:'guidance',message:'Keep the old API'};
+    }
+    if(stages.length===2) return {key,decision:'consult',message:'choose interface'};
+    if(key.stage==='review') assert.match(prompt,/Keep the old API/);
+    return {key,decision:'approved'};
+  };
+  assert.equal((await drive(ctx,fresh())).phase,'complete');
+  assert.deepEqual(stages,['implement','review','architect','review','final']);
+});
+
 test('interruption after reservation preserves fallback limit; live orphan and stale source block', async t => {
   const { ws, state } = await setup(t);
   const record: RecordV1 = { version: 1, ws, phase: 'running', head: ws.baseline, touched: {},

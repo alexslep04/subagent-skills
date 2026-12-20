@@ -1,3 +1,4 @@
+import {ordinaryPath} from './paths.ts';
 import { lstat, readFile } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, sep } from 'node:path';
 
@@ -29,8 +30,7 @@ const outside = (path:string) => isAbsolute(path) || path==='..' || path.startsW
 // Inspect every component, not only the final file: a parent can be a junction.
 async function localFile(root:string,path:string,origin:string) {
   const parts=path.split('/');
-  const sensitive = /^(?:credentials?|secrets?|passwords?|private[-_]?keys?)(?:\.|$)/i;
-  if ((origin!==path && parts.some(p=>sensitive.test(p))) || outside(path) || /[\\:\x00-\x1f]/.test(path) || parts.some(p=>!p || p.startsWith('.') || /[. ]$/.test(p))) {
+  if (outside(path) || !ordinaryPath(path,origin===path)) {
     throw Error(`${origin}: unsafe reference ${path}`);
   }
   let current=root;
@@ -46,7 +46,7 @@ async function localFile(root:string,path:string,origin:string) {
 
 export async function resolvePlanContext(root:string,selected:string) {
   const path=relative(root,selected).split(sep).join('/');
-  const standalone=(source:string)=>({source,rootSource:source,implementations:[] as string[],inventory:[] as string[]});
+  const standalone=(source:string)=>({source,rootSource:source,sourcePaths:outside(path)?[]:[path],implementations:[] as string[],inventory:[] as string[]});
   if (outside(path) || !/\.md$/i.test(path)) return standalone(await readFile(selected,'utf8'));
 
   const queue=[{path,depth:0,origin:path}];
@@ -81,7 +81,7 @@ export async function resolvePlanContext(root:string,selected:string) {
   const rootSource=docs[0]!.content;
   if (seen.size===1) return standalone(rootSource);
   return {
-    source:JSON.stringify({documents:docs,fixturePaths:fixtures}), rootSource,
+    source:JSON.stringify({documents:docs,fixturePaths:fixtures}), rootSource, sourcePaths:[...seen],
     implementations:docs.filter(d=>d.role==='implementation').map(d=>d.content),
     inventory:[...docs.map(d=>d.role+': '+d.path),...fixtures.map(f=>'fixture (path only): '+f)],
   };

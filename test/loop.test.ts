@@ -104,6 +104,36 @@ function failed(s:State,failed:number,total=20,passed=0) {
     progress:{passed,failed,total}});
 }
 
+test('adaptive guidance respects worker stalls, reservations and role separation',()=>{
+  const architect={provider:'local',id:'advisor'};
+  const s=failed(failed(initial(single,{...autoRoles,architect},'autonomous'),3),3);
+  const action=next(s);
+  assert.ok(action.kind==='architect');
+  assert.equal(action.model,architect);
+  assert.equal(s.attempt,3);
+  assert.equal(s.autonomy?.stalls,2);
+  const result=(decision:'approved'|'guidance')=>apply(s,{kind:'result',snapshot:s.snapshot,
+    result:{key:action.key,decision,message:'Try a new approach'}});
+  assert.equal(result('approved').phase,'blocked');
+  assert.equal(result('guidance').phase,'implement');
+  assert.equal(failed(result('guidance'),3).autonomy?.fallback,true);
+});
+
+test('adaptive worker questions use the reviewer as an independent advisor if unset',()=>{
+  const s=initial(single,roles,'autonomous');
+  const action=next(s);
+  assert.ok(action.kind==='implement');
+  const asking=apply(s,{kind:'result',snapshot:'partial',result:{key:action.key,decision:'consult',message:'How?'}});
+  const advise=next(asking);
+  assert.ok(advise.kind==='architect');
+  assert.equal(advise.model,roles.reviewer);
+  const resume=apply(asking,{kind:'result',snapshot:'partial',result:{key:advise.key,decision:'guidance',message:'Try this'}});
+  assert.equal(resume.phase,'implement');
+  assert.equal(resume.attempt,2);
+  assert.equal(resume.history.length,0);
+  assert.equal(resume.snapshot,'partial');
+});
+
 test('autonomous improvements extend the worker and fallback; next task resets to the worker',()=>{
   let s=initial(plan,autoRoles,'autonomous');
   for (const n of [12,9,7,5,3]) s=failed(s,n);

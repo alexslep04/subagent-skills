@@ -1,3 +1,4 @@
+import {relativePath as pathAllowed} from './paths.ts';
 import { createHash } from 'node:crypto';
 import type { Plan, Task } from './loop.ts';
 import type { Binding } from './pi.ts';
@@ -50,9 +51,6 @@ function object(value: unknown): value is Record<string, unknown> {
 }
 function text(value: unknown): value is string { return typeof value === 'string' && !!value.trim(); }
 function strings(value: unknown): value is string[] { return Array.isArray(value) && value.every(text); }
-function pathAllowed(path: string) {
-  return !/[\\:\0]/.test(path) && path.replace(/\/$/, '').split('/').every(p => p && p !== '.' && p !== '..');
-}
 function extras(value: object, allowed: string[]): string[] {
   return Object.keys(value).filter(k => !allowed.includes(k));
 }

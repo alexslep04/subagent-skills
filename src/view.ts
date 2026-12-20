@@ -85,7 +85,7 @@ export function resumeSummary(prior: RecordV1, proposal: Resume) {
     lines.push(clean(proposal.reason));
   }
   if ('model' in action) {
-    const role = action.kind !== 'implement' ? 'Reviewer' : action.role === 'fallback' ? 'Fallback' : 'Worker';
+    const role = action.kind==='architect'?'Architect':action.kind !== 'implement' ? 'Reviewer' : action.role === 'fallback' ? 'Fallback' : 'Worker';
     lines.push(`${role}: ${label(action.model)}`);
   } else if ('checks' in action) {
     lines.push(`Checks: ${brief(action.checks.join(', ') || 'none')}`);
@@ -137,7 +137,7 @@ export function status(record: RecordV1 | null, details = false) {
   if (review) {
     lines.push('Reviewer: '+label(review.reviewer)+' · blocked '+review.count+' time(s)');
   } else if ('model' in action && action.kind !== 'implement') {
-    lines.push(`Reviewer: ${label(action.model)}`);
+    lines.push(`${action.kind==='architect'?'Architect':'Reviewer'}: ${label(action.model)}`);
   } else if (task) {
     const fallback=usingFallback(state) && roles.fallback;
     lines.push(fallback ? `Fallback: ${label(fallback)}` : `Worker: ${label(roles.worker)}`);

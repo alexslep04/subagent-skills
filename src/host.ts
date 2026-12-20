@@ -1,3 +1,4 @@
+import {adaptiveNotice} from './scope.ts';
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -66,6 +67,7 @@ export function settingsSummary({ roles, checks, executionMode='bounded' }: Sett
   const lines = (['worker','reviewer','architect','fallback'] as const).map(role =>
     `${role}: ${roles[role] ? label(roles[role]) : 'none'}`);
   lines.push(`Execution mode: ${executionMode}`);
+  if (executionMode==='autonomous') lines.push(adaptiveNotice);
   lines.push(`Automatic fallback: ${roles.fallbackEnabled ? 'enabled' : 'disabled'}`);
   for (const [id,check] of Object.entries(checks)) {
     const scratch=swiftScratch(check);
@@ -117,6 +119,7 @@ export async function configure(ctx: Context, data: string, dir: string, signal:
       const mode=await ui.select([
         'Execution mode for this project',
         'Bounded: initial attempt and two revisions, then one optional fallback.',
+        adaptiveNotice,
         'Autonomous: continue while improving. After 3 stalled attempts, switch to an approved fallback or stop.',
         'Stop after 3 stalled fallback attempts. More model calls may increase costs. Checks and review still apply.',
       ].join('\n'),[...options,'Cancel'],{signal});

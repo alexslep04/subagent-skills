@@ -10,6 +10,7 @@ import { initial, type State } from '../src/loop.ts';
 import { prepare, type Approval } from '../src/prepare.ts';
 import { ensureGit, requireReady } from '../src/readiness.ts';
 import { resetOptions, resetRun } from '../src/reset.ts';
+import {adaptiveNotice} from '../src/scope.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
 import { clean, deferredSummary, label, liveStatus, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
@@ -61,7 +62,9 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     if (!method && plan.methodology !== 'plan-only') throw Error('Selected methodology unavailable');
     const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
       .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
-    run.resume = { sourceFingerprint: await fingerprint(cached.path), instructions,
+    const context=await resolvePlanContext(root,cached.path);
+    run.sourcePaths=context.sourcePaths;
+    run.resume = { sourceFingerprint:sha(context.source), instructions,
       quarantine: async paths => {
         if (!await ui.confirm('Quarantine unexpected files?',[
           'Move only these untracked additions into private recovery storage outside the workspace:',
@@ -76,7 +79,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
         const scratch=Object.values(config.checks).map(check=>swiftScratch(check)).filter(Boolean);
-        const summary = resumeSummary(prior,proposal)+(scratch.length?'\nSwift scratch: '+scratch.join(', '):'');
+        const summary = resumeSummary(prior,proposal)+(prior.state.autonomy?'\n'+adaptiveNotice:'')+(scratch.length?'\nSwift scratch: '+scratch.join(', '):'');
         const selection = proposal.evidenceOnly ? 'Refresh named evidence and review' : proposal.reviewStop ? 'Retry independent review' :
           proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
         const alternate='Choose another reviewer';
@@ -113,7 +116,8 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
             if (choice===autonomous && !await ui.confirm('Enable autonomous mode for this run?', [
               'Allow further implementation and review while checks improve. This may increase model costs.',
               'After 3 stalled attempts, use an approved fallback if still available, otherwise stop.',
-              'Checks, independent review and scope restrictions remain mandatory. Project defaults will not change.',
+              adaptiveNotice,
+              'Checks and independent review remain mandatory. Project defaults will not change.',
             ].join('\n'),{signal})) return false;
             if (signal.aborted) return false;
             if (await fingerprint(cached.path) !== plan.sourceFingerprint) throw Error('Plan changed during resume');
@@ -130,7 +134,8 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
   }
   const path = await chooseFile(ctx, arg, cached?.path);
   await requireReady(ctx.cwd,path);
-  const {source,rootSource,implementations,inventory} = await resolvePlanContext(root,path);
+  const {source,rootSource,implementations,inventory,sourcePaths} = await resolvePlanContext(root,path);
+  run.sourcePaths=sourcePaths;
   const { head, tree } = await startingPoint(ctx.cwd);
   const configured = config.checks;
   config.checks = run.checks = await discoverChecks(root,rootSource,configured,implementations);

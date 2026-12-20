@@ -1,3 +1,4 @@
+import {ordinaryPath} from './paths.ts';
 import {lstat,mkdir,mkdtemp,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
@@ -61,8 +62,7 @@ async function candidates(record:RecordV1,snapshot:Snapshot,paths:string[]) {
   const {ws,state,head}=record;
   if (!interruptedWorker(record) || snapshot.head!==head || snapshot.base!==head ||
       !paths.length || paths.length>16 || paths.some(p=>p.length>240 || inScope(p,state.task!.scope) ||
-        /[\\:\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufffd]/.test(p) ||
-        p.split('/').some(s=>!s||s==='.'||s==='..'||/^\.git$/i.test(s)||/[. ]$/.test(s)))) return;
+        !ordinaryPath(p))) return;
   const untracked=(await git(ws.path,['ls-files','--others','--exclude-standard','-z','--',...paths])).split('\0');
   if (!paths.every(p=>untracked.includes(p)) || await git(ws.path,['ls-tree',head,'--',...paths]) ||
       await git(ws.path,['ls-tree',state.snapshot,'--',...paths]) ||

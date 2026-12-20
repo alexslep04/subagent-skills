@@ -1,3 +1,4 @@
+import {additionalPaths,type ScopeCheck} from './scope.ts';
 import {testIdentifier} from './evidence.ts';
 import { inScope, type Snapshot } from './git.ts';
 import { apply, attemptsExhausted, next, noChange, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
@@ -5,7 +6,7 @@ import { legacyBlocker, legacyReviewerBlocker } from './protocol.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
-export type Observed = Inputs & { snapshot: Snapshot; scopedContent?:boolean; newPathsOnly?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
+export type Observed = Inputs & { snapshot: Snapshot; scope?:ScopeCheck; scopedContent?:boolean; newPathsOnly?:boolean; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
 export type Recovery = { evidenceOnly?:boolean; reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
@@ -119,9 +120,32 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   }
   const cleanTask=!snapshot.paths.length && snapshot.head===snapshot.base && snapshot.tree===snapshot.headTree;
   const existing=cleanTask && actual.scopedContent===true;
+  const unchanged=snapshot.head===record.head && snapshot.tree===state.snapshot && !actual.changed?.length;
+  const extra=additionalPaths(state,snapshot);
+  const adaptive=!!state.autonomy && !!state.task?.checks.length && actual.scope?.blocked.length===0 &&
+    JSON.stringify(actual.scope.extra)===JSON.stringify(extra);
+  const allowed=!extra.length || adaptive;
+  const candidate=allowed && (!!snapshot.paths.length || existing);
+  const interrupted=interruptedWorker(record);
+  const reservedError=state.phase==='blocked' && record.phase==='blocked' && !intent && !record.child &&
+    record.lastResult==='error' && record.reservations.includes(state.plan.runId+':'+(state.sequence-1));
+  // All verification handoffs discard stale evidence and review authority.
+  const recheck=(patch:Partial<State>={}):State=>({...state,phase:'check',sequence:state.sequence+1,
+    snapshot:snapshot.tree,reason:undefined,evidence:[],reviewedPaths:undefined,consultation:undefined,...patch});
+  // Pre-adaptive versions rejected the entire worker result before saving its
+  // new tree. Require matching reservation, reason and exact offending paths.
+  const legacyScope=reservedError && record.reason==='Worker changed unapproved paths' &&
+    state.reason===record.reason && !state.workerStop && !record.reviewBlock && !record.retryReview &&
+    extra.length>0 && JSON.stringify(record.unapprovedPaths)===JSON.stringify(extra);
+  if (adaptive && (legacyScope || (interrupted && actual.changed?.length)) &&
+      snapshot.head===record.head && snapshot.head===snapshot.base && snapshot.paths.length &&
+      snapshot.tree!==state.rejectedSnapshot) {
+    return {kind:'inspect',reason:'Keep adaptive project edits and require fresh checks and independent review?',
+      changed:actual.changed,invalidated:['checks','review'],
+      proposed:recheck()};
+  }
   if (legacyNoChange(record)) {
-    if (!cleanTask || snapshot.head!==record.head || snapshot.tree!==state.snapshot ||
-        actual.changed?.length || actual.scopedContent===undefined) {
+    if (!cleanTask || !unchanged || actual.scopedContent===undefined) {
       return {kind:'blocked',reason:'Cannot recover no-change attempt on a changed or unverified workspace.'};
     }
     // The old controller already advanced sequence and reserved the last
@@ -138,8 +162,7 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   // preflight again before dispatch, even on an empty initial task tree.
   if (record.lastResult==='preflight' && record.phase==='blocked' && state.phase==='blocked' &&
       state.task && !record.child && !intent && !record.unapprovedPaths?.length) {
-    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
-        !snapshot.paths.every(path=>inScope(path,state.task!.scope))) {
+    if (!unchanged || !allowed) {
       return {kind:'blocked',reason:'Workspace changed since preflight. Inspect before continuing.'};
     }
     return {kind:'inspect',reason:'Recheck the environment and dispatch the pending worker only if ready?',
@@ -147,8 +170,7 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   }
   const reviewStop=reviewerStop(record);
   if (reviewStop) {
-    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
-        (state.task && ((!snapshot.paths.length && !existing) || !snapshot.paths.every(path=>inScope(path,state.task!.scope))))) {
+    if (!unchanged || (state.task && !candidate)) {
       return {kind:'blocked',reason:'Workspace changed since verification. Cannot retry the blocked review.'};
     }
     const reason=state.reason===legacyReviewerBlocker?'Original reviewer explanation unavailable (legacy run).':state.reason!;
@@ -166,46 +188,40 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     const [testName]=names;
     if (names.size===1 && testIdentifier(testName) && /\bno (?:code|source) changes? (?:is |are )?(?:needed|required)\b/i.test(finding) &&
         /\b(?:proof|evidence|output|results?)\b/i.test(finding)) {
-      if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
-          (!snapshot.paths.length&&!existing) || !snapshot.paths.every(path=>inScope(path,state.task!.scope))) {
+      if (!unchanged || !candidate) {
         return {kind:'blocked',reason:'Workspace changed since the evidence request. Inspect before resuming.'};
       }
       return {kind:'inspect',evidenceOnly:true,invalidated:['checks','review'],
         reason:'Confirm evidence only for '+testName+'? Repeat approved checks and independent review without granting worker attempts.',
-        proposed:{...state,phase:'check',refresh:{snapshot:state.snapshot,testName},
-          sequence:state.sequence+1,reason:undefined,evidence:[],feedback:[finding]}};
+        proposed:recheck({refresh:{snapshot:state.snapshot,testName},feedback:[finding]})};
     }
   }
   const handoff=workerHandoff(record);
   const retry=handoff ? 'check' : retryableCheck(record) ?? (modeChoice && (record.lastResult==='checked' ? 'check' : 'implement'));
   if (retry) {
-    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length) {
+    if (!unchanged) {
       return {kind:'blocked',reason:'Workspace changed since the failed check. Restore the unchanged snapshot before retrying.'};
     }
     const emptyRetry=cleanTask && retry==='implement' && record.lastResult==='no_progress';
-    if (state.task && ((!snapshot.paths.length && !emptyRetry && (!existing || handoff)) ||
-        !snapshot.paths.every(path=>inScope(path,state.task!.scope)))) {
+    if (state.task && !emptyRetry && (!candidate || (handoff && !snapshot.paths.length))) {
       return {kind:'blocked',reason:'Cannot retry checks outside the approved task scope'};
     }
     if (handoff) {
       const detail=state.reason===legacyBlocker ? 'Older worker blocker: original reason unavailable.' : state.reason;
       return {kind:'inspect',workerHandoff:true,reason:detail+' Inspect the workspace before retrying.',
-        invalidated:['checks','review'],proposed:{...state,workerStop:true,phase:'check',
-          sequence:state.sequence+1,reason:undefined,evidence:[]}};
+        invalidated:['checks','review'],proposed:recheck({workerStop:true})};
     }
     const reason=record.lastResult==='no_progress' ? 'No progress. Authorize additional attempts with corrective feedback?' :
       retry==='implement' ? 'Revise the unchanged work using the outstanding review feedback?' :
       'Rerun approved checks on the unchanged snapshot? No new implementation attempts are granted by verification alone. Required review still applies.';
     return {kind:'inspect',reason,modeChoice,
-      proposed:{...state,phase:retry,sequence:state.sequence+1,reason:undefined,evidence:[]}};
+      proposed:recheck({phase:retry})};
   }
   const effect = next(state);
   const stage = state.task ? 'review' : 'final-review';
   const legacyReview = state.reason === `${stage} failed; inspect provider, executable or workspace`;
-  if (state.phase === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
-      record.lastResult === 'error' && (record.retryReview === stage || legacyReview) &&
-      record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) {
-    if (snapshot.head !== record.head || snapshot.tree !== state.snapshot) {
+  if (reservedError && (record.retryReview === stage || legacyReview)) {
+    if (!unchanged || !allowed) {
       return { kind:'blocked', reason:'Workspace changed since verification. Recheck the original snapshot before retrying review.' };
     }
     return { kind:'inspect', reason:`Retry ${stage} on the unchanged verified snapshot? This starts a new reviewer session.`,
@@ -213,16 +229,13 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   }
   // Older launchers discarded the underlying worker error. Never infer success from it.
   // Offer a verified, user-confirmed handoff of existing edits, not a replay of the worker.
-  const scopedWorker = effect.kind === 'blocked' && record.phase === 'blocked' && !intent && !record.child &&
-    record.lastResult === 'error' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
-    snapshot.head === record.head && snapshot.paths.length > 0 &&
-    !!state.task?.checks.length && snapshot.paths.every(path=>inScope(path,state.task!.scope));
+  const scopedWorker=reservedError && snapshot.head===record.head && snapshot.paths.length>0 &&
+    !!state.task?.checks.length && allowed;
   if (scopedWorker && (state.reason==='implement: Session or workspace verification failed.' ||
       state.reason==='Verified build output quarantined; fresh verification required.') &&
-      record.reason===state.reason && !record.unapprovedPaths?.length &&
-      snapshot.tree===state.snapshot && !actual.changed?.length) {
+      record.reason===state.reason && !record.unapprovedPaths?.length && unchanged) {
     return {kind:'inspect',reason:'Verify unchanged work? Failure stops without another worker. Success requires independent review.',
-      invalidated:['checks','review'],proposed:{...state,repairCheck:true,phase:'check',sequence:state.sequence+1,evidence:[],reason:undefined}};
+      invalidated:['checks','review'],proposed:recheck({repairCheck:true})};
   }
   const generated = snapshot.generated ?? [];
   const artifact = scopedWorker && state.reason === 'Worker changed unapproved paths' &&
@@ -234,7 +247,7 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
   // existing work even if its filtered tree is identical to the last attempt.
   if (artifact && snapshot.tree === state.snapshot) {
     return {kind:'inspect',reason:`Exclude verified Swift test output (${generated.join(', ')}) and run fresh checks and review?`,
-      invalidated:['checks','review'],proposed:{...state,phase:'check',sequence:state.sequence+1,evidence:[],reason:undefined}};
+      invalidated:['checks','review'],proposed:recheck()};
   }
   const legacyEdits = scopedWorker && snapshot.tree !== state.snapshot &&
     (artifact || state.reason === 'implement failed; inspect provider, executable or workspace');
@@ -273,7 +286,6 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     // An earlier directory declaration alone is not ownership of every future file.
     // Never make this exception for known prior edits, missing inventories or a
     // general manual edit. Require a reserved assignment and explicit file scope.
-    const interrupted=interruptedWorker(record);
     const newAssignment=interrupted && actual.newPathsOnly && task.checks.length &&
       changed.every(p=>task.scope.includes(p)) && snapshot.paths.every(p=>inScope(p,task.scope)) &&
       prior.every(({taskId})=>{
@@ -287,8 +299,7 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     if ((!snapshot.paths.length && !existing) || snapshot.tree===state.rejectedSnapshot) {
       return {...details,kind:'blocked',reason:'Edits removed the work or restored a rejected snapshot. Inspect before resuming.'};
     }
-    const proposed: State = { ...state, phase: 'check', sequence: state.sequence + 1,
-      snapshot: snapshot.tree, evidence: [], reason: undefined };
+    const proposed=recheck();
     const reason = legacyEdits
       ? 'Previous worker completion was not verified. Inspect the existing work, then run fresh checks and independent review?'
       : 'Keep edits and repeat checks and review?';

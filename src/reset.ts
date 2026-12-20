@@ -77,7 +77,8 @@ export async function resetRun(store:Store,mode:Mode,confirm:Confirm):Promise<Re
       await git(ws.root,['worktree','add','-b',branch,path,base]);
       await store.save(lease,{...record,ws:{...ws,path,branch},phase:'ready',lastResult:undefined,reason:undefined,
         unapprovedPaths:undefined,retryReview:undefined,reviewBlock:undefined,state:{...state,snapshot,sequence:state.sequence+1,
-          phase:'implement',attempt:1,feedback:[],evidence:[],previousReview:undefined,rejectedSnapshot:undefined,refresh:undefined,workerStop:undefined,repairCheck:undefined,reason:undefined,
+          phase:'implement',attempt:1,feedback:[],evidence:[],previousReview:undefined,rejectedSnapshot:undefined,refresh:undefined,
+          advice:undefined,consultation:undefined,reviewedPaths:undefined,retriedDecision:undefined,workerStop:undefined,repairCheck:undefined,reason:undefined,
           autonomy:state.autonomy?{fallback:false,stalls:0}:undefined}});
       return {message:'Task reset. Previous work retained at '+ws.path+'. Use /orchestrate resume to confirm execution.'};
     }

@@ -41,6 +41,7 @@ type Assignment = { key: AssignmentKey; model: Binding; instructions: string; fe
 type Local = { id: string; snapshot: string };
 export type Effect =
   | (Assignment & { kind: 'implement'; taskId: string; role: 'worker' | 'fallback' })
+  | (Assignment & { kind:'architect'; evidence:string[] })
   | (Assignment & { kind: 'review'; taskId: string; evidence: string[] })
   | (Assignment & { kind: 'final-review'; evidence: string[] })
   | (Local & { kind: 'check'; taskId: string; checks: string[] })
@@ -49,12 +50,12 @@ export type Effect =
   | { kind: 'blocked'; reason: string }
   | { kind: 'complete' };
 export type Outcome =
-  | { kind: 'result'; result: Result; snapshot: string; noChange?:'missing'|'existing'|'rejected' }
+  | { kind: 'result'; result: Result; snapshot: string; additionalPaths?:string[]; noChange?:'missing'|'existing'|'rejected' }
   | (Local & { kind: 'unavailable'; reason:string })
   | (Local & { kind: 'skipped' })
-  | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress; reports?:string[]; matched?:boolean })
+  | (Local & { kind: 'checked'; passed: boolean; summary: string; progress?:Progress; reports?:string[]; matched?:boolean; structural?:boolean })
   | (Local & { kind: 'saved'; commit: string })
-  | { kind: 'error'; reason: string };
+  | { kind: 'error'; reason: string; missingDecision?:boolean };
 
 // Serializable state only. The driver persists intent before executing the next effect.
 export type State = {
@@ -66,6 +67,10 @@ export type State = {
   task?: Task;
   attempt: number;
   autonomy?: Autonomy;
+  retriedDecision?:string;
+  consultation?: {question:string;returnTo:'implement'|'review'|'final-review'};
+  advice?: {snapshot:string;message:string};
+  reviewedPaths?: {snapshot:string;paths:string[]};
   feedback: string[];
   previousReview?: string[];
   rejectedSnapshot?: string;
@@ -80,6 +85,10 @@ function block(s: State, reason: string): State {
   return { ...s, phase: 'blocked', reason };
 }
 function schedule(s: State): State {
+  delete s.consultation;
+  delete s.retriedDecision;
+  delete s.advice;
+  delete s.reviewedPaths;
   delete s.rejectedSnapshot;
   delete s.refresh;
   const completed = new Set(s.history.map(item => item.taskId));
@@ -122,6 +131,14 @@ function measure(current:Autonomy, result:Progress):Autonomy {
     best:improved || baseline ? result : best};
 }
 
+export function canConsult(s:State) {
+  return !!s.autonomy && !s.consultation && s.advice?.snapshot!==s.snapshot;
+}
+
+function consult(s:State,question:string,returnTo:NonNullable<State['consultation']>['returnTo']):State {
+  return {...s,phase:'architect',consultation:{question,returnTo}};
+}
+
 export function revise(s: State, feedback: string[], progress:Progress={passed:0}): State {
   // Verification-only recovery keeps the original exhausted budget, even
   // if a check improves or the independent reviewer requests a revision.
@@ -137,7 +154,11 @@ export function revise(s: State, feedback: string[], progress:Progress={passed:0
     }
     s={...s,autonomy};
   }
-  return { ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };
+  const retry:State={ ...s, phase: 'implement', attempt: s.attempt + 1, feedback, evidence: [] };
+  if (s.autonomy?.stalls===stallLimit-1 && s.roles.architect && !s.advice) {
+    return consult(retry,'Repeated stalls. Diagnose the outstanding findings and suggest a different concrete approach.','implement');
+  }
+  return retry;
 }
 
 // The caller already consumed the worker reservation. Reuse the same
@@ -160,6 +181,11 @@ export function next(s: State): Effect {
   switch (kind) {
     case 'blocked': return { kind, reason: s.reason ?? 'Blocked' };
     case 'complete': return { kind };
+    case 'architect':
+      if (!s.autonomy || !s.consultation) return {kind:'blocked',reason:'Missing architecture assignment'};
+      return {kind,key:key('architect'),model:roles.architect??roles.reviewer,
+        instructions:'Advise on the engineering question within the approved requirements. Never grant permissions, approve work or implement it.',
+        feedback:[s.consultation.question,...s.feedback],evidence:s.evidence};
     case 'final-check': return { kind, id, snapshot, checks: plan.finalChecks };
     case 'final-review':
       if (!plan.finalReview) return { kind: 'blocked', reason: 'Missing final review instructions' };
@@ -188,7 +214,13 @@ export function apply(state: State, outcome: Outcome): State {
   const effect = next(state);
   if (effect.kind === 'complete' || effect.kind === 'blocked') return state;
   const s = { ...state, sequence: state.sequence + 1 };
-  if (outcome.kind === 'error') return block(s, outcome.reason);
+  if (outcome.kind === 'error') {
+    const stage=effect.kind+':'+s.snapshot;
+    if (s.autonomy && outcome.missingDecision && 'key' in effect && effect.kind!=='implement' && s.retriedDecision!==stage) {
+      return {...s,retriedDecision:stage};
+    }
+    return block(s, outcome.reason);
+  }
   if (!outcome.snapshot || (effect.kind !== 'implement' && outcome.snapshot !== s.snapshot)) {
     return block(s, 'Workspace changed; revalidate before continuing');
   }
@@ -201,12 +233,30 @@ export function apply(state: State, outcome: Outcome): State {
       }
       return block(s, result.reason);
     }
+    if (effect.kind==='architect') {
+      if (result.decision!=='guidance'||!s.consultation) return block(s,'Invalid architecture response');
+      const {returnTo}=s.consultation;
+      delete s.consultation;
+      return {...s,phase:returnTo,advice:{snapshot:s.snapshot,message:result.message}};
+    }
+    if (result.decision==='consult') {
+      if (!canConsult(s)) return block(s,'Architecture guidance already supplied or unavailable');
+      if (effect.kind==='implement') {
+        const retry=revise({...s,snapshot:outcome.snapshot},s.feedback);
+        return retry.phase==='blocked'?retry:consult(retry,result.message,'implement');
+      }
+      return consult(s,result.message,effect.kind);
+    }
     if (effect.kind === 'implement') {
       if (result.decision !== 'done') return block(s, 'Invalid worker verdict');
       if (outcome.noChange) return noChange({...s,snapshot:outcome.snapshot},outcome.noChange);
       return { ...s, phase: 'check', snapshot: outcome.snapshot, evidence: result.evidence };
     }
     if (result.decision === 'approved') {
+      if (effect.kind==='review' && outcome.additionalPaths?.length) {
+        if (!s.autonomy || !s.task?.checks.length) return block(s,'Additional files require verified autonomous review');
+        s.reviewedPaths={snapshot:s.snapshot,paths:outcome.additionalPaths};
+      }
       return { ...s, phase: effect.kind === 'review' ? 'checkpoint' : 'complete' };
     }
     if (result.decision==='evidence_requested') {
@@ -243,7 +293,11 @@ export function apply(state: State, outcome: Outcome): State {
     }
     delete s.workerStop;
     delete s.repairCheck;
-    return { ...s, phase: 'review', evidence: [...s.evidence, ...reports, summary] };
+    const checked:State={ ...s, phase: 'review', evidence: [...s.evidence, ...reports, summary] };
+    if (outcome.kind==='checked' && outcome.structural && canConsult(s) && s.roles.architect) {
+      return consult(checked,'Assess changes to existing files beyond the plan. Advise the reviewer on compatibility, design and required cleanup.','review');
+    }
+    return checked;
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {
     const entry = { taskId: effect.taskId, snapshot: outcome.snapshot, commit: outcome.commit };
