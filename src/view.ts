@@ -131,7 +131,10 @@ export function status(record: RecordV1 | null, details = false) {
     const shown = details ? unapprovedPaths : unapprovedPaths.slice(0,3);
     lines.push(...shown.map(path=>'  '+(details ? clean(path) : brief(path,120))));
     if (shown.length < unapprovedPaths.length) lines.push(`  … ${unapprovedPaths.length-shown.length} more`);
-    lines.push('Next: Review out-of-scope changes. See /orchestrate status --details.');
+    lines.push('Next: Review out-of-scope changes with /orchestrate status --details. For misplaced Swift output use /orchestrate reset.');
+  } else if (reason==='implement: Session or workspace verification failed.' ||
+      reason==='Verified build output quarantined; fresh verification required.') {
+    lines.push('Next: /orchestrate resume to verify unchanged work, or /orchestrate reset to inspect repair options.');
   } else if (reason === 'Worker changed unapproved paths') {
     lines.push('Next: Use /orchestrate resume to check for verified build output.');
   } else if (phase === 'paused' || phase === 'interrupted') {

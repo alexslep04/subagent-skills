@@ -11,6 +11,15 @@ async function fixture(t: TestContext) {
   return openWorkspace(f.root, 'first-run');
 }
 
+test('oversized diff never hides path violations or produces partial review input',async t=>{
+  const ws=await fixture(t);
+  await writeFile(join(ws.path,'huge.txt'),'x'.repeat(17*1024*1024));
+  const summary=await inspect(ws,ws.baseline,false);
+  assert.deepEqual(summary.paths,['huge.txt']);
+  assert.equal(summary.diff,'');
+  await assert.rejects(inspect(ws,ws.baseline),/16 MiB.*reset/);
+});
+
 async function swiftPackage(t:TestContext) {
   const ws=await fixture(t);
   const dir=join(ws.path,'Packages/Core');
@@ -45,6 +54,16 @@ test('Swift test bundle duplicate does not change verification tree or enter the
   const commit=await checkpoint(ws,after,['.gitignore','Packages/Core/Package.swift']);
   assert.equal(await git(ws.path,'ls-tree',commit,'--','Packages/Core/Info.plist'),'');
   assert.equal(await readFile(file,'utf8'),xml);
+});
+
+test('a verified duplicate under a platform scratch path is excluded',async t=>{
+  const {ws,file,output,xml}=await swiftPackage(t);
+  await writeFile(file,xml);
+  await writeFile(output,xml);
+  const build=join(ws.path,'Packages/Core/.build');
+  await mkdir(join(build,'pi-'+process.platform));
+  await rename(join(build,'out'),join(build,'pi-'+process.platform,'out'));
+  assert.deepEqual((await inspect(ws,ws.baseline)).generated,['Packages/Core/Info.plist']);
 });
 
 test('plists without proof, app metadata, linked products and staged or tracked files stay in scope checks',async t=>{

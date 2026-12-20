@@ -89,6 +89,16 @@ test('check diagnostics identify failures without exposing absolute paths, fixtu
   assert.doesNotMatch(checkDiagnostic('error: bad request Authorization: Bearer PRIVATE_TOKEN') ?? '',/PRIVATE/);
 });
 
+test('Swift test scratch is package-local, platform-specific, and never overrides explicit choices',async()=>{
+  const {swiftScratch}=await import('../src/checks.ts');
+  const check={executable:'C:/Tools/swift.exe',argv:['test','--package-path','Packages/Core']};
+  assert.equal(swiftScratch(check,'win32'),'Packages/Core/.build/pi-win32');
+  assert.equal(swiftScratch({executable:'swift',argv:['test']},'linux'),'.build/pi-linux');
+  for(const argv of [['build'],['test','--scratch-path','elsewhere'],['test','--build-path=other'],['test','--package-path','../escape']]){
+    assert.equal(swiftScratch({...check,argv},'win32'),undefined);
+  }
+});
+
 test('toolchain errors are specific to the executable, not generic compiler or test failures', async()=>{
   const {toolchainIssue}=await import('../src/checks.ts');
   const missing="<unknown>:0: error: unable to load standard library for target 'x86_64-unknown-windows-msvc'";

@@ -88,9 +88,31 @@ export function readyCheck({executable,argv}: Check, host: Host = {
 const relative = (path: string) => path.split('/').every(part => /^[\w][\w.-]*$/.test(part) && !part.endsWith('.'));
 const swift = (path = ''): Check => ({ executable:'swift', argv:path ? ['test','--package-path',path] : ['test'] });
 
+function swiftTest(check:Check) {
+  return /(?:^|[\\/])swift(?:\.exe)?$/i.test(check.executable) && check.argv[0]==='test';
+}
+
+// Only augment the standard forms. Never reinterpret custom SwiftPM flags.
+export function swiftScratch(check:Check,platform:NodeJS.Platform=process.platform) {
+  if (!swiftTest(check)) return;
+  const {argv}=check;
+  const suffix='.build/pi-'+platform;
+  if (argv.length===1) return suffix;
+  if (argv.length===3 && argv[1]==='--package-path' && relative(argv[2]!)) return argv[2]+'/'+suffix;
+}
+
 // Missing components are expected in greenfield plans. Recheck in the worker tree before spawn.
 export async function checkPath(root: string, {executable,argv}: Check): Promise<boolean> {
-  const flags = executable === 'swift' ? ['--package-path'] : executable === 'xcodebuild' ? ['-project','-workspace'] : [];
+  const scratch=swiftScratch({executable,argv});
+  if (scratch) {
+    let dir=root;
+    for (const part of scratch.split('/')) {
+      dir=join(dir,part);
+      try { if (!(await lstat(dir)).isDirectory()) return false; }
+      catch(error) { if ((error as NodeJS.ErrnoException).code==='ENOENT') break; return false; }
+    }
+  }
+  const flags = swiftTest({executable,argv}) || executable==='swift' ? ['--package-path'] : executable === 'xcodebuild' ? ['-project','-workspace'] : [];
   for (const [index,arg] of argv.entries()) {
     if (!flags.includes(arg)) continue;
     const path = argv[index+1];

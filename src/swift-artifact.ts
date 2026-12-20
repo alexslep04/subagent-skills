@@ -26,18 +26,22 @@ export async function swiftTestDuplicate(root:string, path:string):Promise<boole
       '<key>CFBundlePackageType</key><string>BNDL</string></dict></plist>';
     if (xml!==expected) return false;
 
-    let products=dir;
-    for (const part of ['.build','out','Products']) {
-      products=join(products,part);
-      if (!(await lstat(products)).isDirectory()) return false;
-    }
-    for (const config of await readdir(products,{withFileTypes:true})) {
-      if (!config.isDirectory()) continue;
-      const output=join(products,config.name,bundle+'.bundle');
-      if (!(await lstat(output).catch(()=>null))?.isDirectory()) continue;
-      const copy=join(output,'Info.plist');
-      const other=await lstat(copy).catch(()=>null);
-      if (other?.isFile() && other.size===data.length && data.equals(await readFile(copy))) return true;
+    for (const subdir of [['.build','pi-'+process.platform,'out','Products'],['.build','out','Products']]) {
+      let products=dir;
+      let valid=true;
+      for (const part of subdir) {
+        products=join(products,part);
+        if (!(await lstat(products).catch(()=>null))?.isDirectory()) {valid=false;break;}
+      }
+      if (!valid) continue;
+      for (const config of await readdir(products,{withFileTypes:true})) {
+        if (!config.isDirectory()) continue;
+        const output=join(products,config.name,bundle+'.bundle');
+        if (!(await lstat(output).catch(()=>null))?.isDirectory()) continue;
+        const copy=join(output,'Info.plist');
+        const other=await lstat(copy).catch(()=>null);
+        if (other?.isFile() && other.size===data.length && data.equals(await readFile(copy))) return true;
+      }
     }
   } catch { /* Missing or inaccessible evidence is not an exclusion. */ }
   return false;

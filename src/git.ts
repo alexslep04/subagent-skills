@@ -96,7 +96,19 @@ export async function changedPaths(ws: Workspace, oldTree: string, newTree: stri
   return names.split('\0').filter(Boolean);
 }
 
-export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
+export class DiffLimitError extends Error {
+  constructor() { super('Git diff exceeds 16 MiB. No partial review. Inspect generated output with /orchestrate reset.'); }
+}
+export async function reviewDiff(ws:Workspace, {base,tree}:Pick<Snapshot,'base'|'tree'>) {
+  try {
+    return await git(ws.path,['diff','--no-renames','--no-ext-diff','--no-textconv','--binary',base,tree,'--']);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new DiffLimitError();
+    throw error;
+  }
+}
+
+export async function inspect(ws: Workspace, base: string, includeDiff=true): Promise<Snapshot> {
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(base)) throw Error('Invalid Git baseline');
   const path = ws.path;
   const [branch, head, source, linked] = await Promise.all([
@@ -124,9 +136,8 @@ export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
       await git(path,['update-index','--force-remove','--',...generated],index);
       tree = (await git(path,['write-tree'],index)).trim();
     }
-    const diffArgs = ['diff','--no-renames','--no-ext-diff','--no-textconv'];
     const [diff, meta] = await Promise.all([
-      git(path, [...diffArgs,'--binary',base,tree,'--']),
+      includeDiff ? reviewDiff(ws,{base,tree}) : '',
       git(path, ['log','-1','--format=%T %P',head]),
     ]);
     const [headTree, ...parents] = meta.trim().split(' ');
@@ -135,7 +146,7 @@ export async function inspect(ws: Workspace, base: string): Promise<Snapshot> {
 }
 
 export async function checkpoint(ws: Workspace, approved: Snapshot, scope: string[]): Promise<string> {
-  const { head, tree, paths } = await inspect(ws, approved.base);
+  const { head, tree, paths } = await inspect(ws, approved.base,false);
   if (head !== approved.head || tree !== approved.tree) throw Error('Reviewed snapshot changed');
   if (!paths.every(path => inScope(path, scope))) throw Error('Change outside approved scope');
   const headTree = await rev(ws.path, 'HEAD^{tree}');

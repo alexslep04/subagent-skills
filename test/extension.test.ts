@@ -117,6 +117,24 @@ test('setup persists autonomous mode only in the project and previews it at laun
   assert.doesNotMatch(p.notes.at(-1)!,/revision/);
 });
 
+test('reset lists repair first, requires confirmation and preserves cancelled runs',async t=>{
+  const f=await fixture(t);
+  const p=f.session(async job=>({key:job.key,decision:'blocked',reason:'Worker reported a blocker'}));
+  await p.command('setup');
+  await p.command('start '+f.source);
+  for(let i=0;i<160 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,60));
+  const before=await f.store.read();
+  assert.equal(before?.phase,'blocked');
+  const next=f.session();
+  let menu:string[]=[],body='';
+  next.ctx.ui.select=async(_,options)=>{menu=options;return 'Delete orchestration run';};
+  next.ctx.ui.confirm=async(_,detail)=>{body=detail;return false;};
+  await next.command('reset');
+  assert.match(menu[0]!,/Repair/);
+  assert.match(body,/Permanently delete/);
+  assert.deepEqual(await f.store.read(),before);
+});
+
 test('worker handoff requires separate confirmation, never offers an automatic revision',async t=>{
   const f=await fixture(t);
   const p=f.session(async job=>{

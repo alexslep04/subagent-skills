@@ -53,7 +53,20 @@ State what can proceed independently. For example, “Build and test with fixtur
 
 Verification is detected during preparation. For example, write “Run `node --test` after each task and at completion” in Markdown. The extension proposes a `unit` check for one recognized test runner (`node --test`, `npm test`, `pytest`, `cargo test` or `go test ./...`). Use inline backticks for the exact command. It also checks project metadata such as a package test script, pytest configuration, Cargo.toml or go.mod. Existing configured checks take precedence. Ambiguous or unknown runners are not automatically authorized. Review the commands shown before launch: scripts and tests run with your permissions.
 
+### Workspace repair and reset
+
+Run `/orchestrate reset` in an idle session. Each choice requires a separate confirmation. Cancel leaves the run unchanged. Reset does not start workers, change project settings or delete Git worktrees or branches.
+
+- **Repair workspace and preserve progress** previews a misplaced Linux SwiftPM debug build at the worker root. It moves only recognized untracked output into private quarantine after checking that removing it restores the saved in-scope snapshot. Unknown files, staged output and changed work require manual inspection. Keep the quarantine until you have verified the work. Use `/orchestrate resume` to confirm fresh checks and independent review.
+- **Restart current task** keeps the old workspace and creates a new one from the last reviewed commit. It resets the current task’s attempt budget and fallback, not completed tasks. Resume still checks approved resources and policy.
+- **Archive run and start fresh** moves the active checkpoints, cached approval and translation to an archive in private storage. Use `/orchestrate start` separately.
+- **Delete orchestration run** permanently removes those metadata files instead. Source and worker files remain available for manual recovery.
+
+Uncertain process ownership blocks reset. Path inspection precedes binary review. Diffs above 16 MiB stop execution rather than giving a reviewer incomplete input.
+
 ### Swift and custom checks
+
+Standard `swift test` and `swift test --package-path <dir>` checks use a package-local `.build/pi-<platform>` scratch directory to separate Linux and Windows builds. Keep `.build/` ignored. Custom commands and explicit scratch paths are not rewritten.
 
 For a new app, put each command in the plan at the stage that needs it. For example:
 
@@ -128,7 +141,7 @@ A fresh read-only reviewer checks the actual diff after checks pass. Each approv
 
 Keep Pi open. Ordinary input and shell shortcuts are guarded during execution, but other extensions, slash commands and external processes can bypass those hooks. Use one Pi agent directory for all sessions in the repository. Startup does not resume work. Shutdown requests cancellation; hard kills may leave descendants. If cleanup, ownership, history or edit impact is uncertain, stop and inspect manually. Do not delete locks or reset the worktree to force a restart.
 
-Swift on Windows can leave a test resource bundle's `Info.plist` next to `Package.swift`. Only an untracked, unstaged Swift test plist matching the generated metadata format and a byte-identical copy under `.build/out/Products/<configuration>/<test-bundle>.bundle/` is excluded from review snapshots and commits. The file stays on disk. Tracked files, app plists and unmatched output still undergo normal scope checks.
+Swift on Windows can leave a test resource bundle's `Info.plist` next to `Package.swift`. Only an untracked, unstaged Swift test plist matching the generated metadata format and a byte-identical copy under `.build/out/Products/<configuration>/<test-bundle>.bundle/` or its platform-specific scratch equivalent is excluded from review snapshots and commits. The file stays on disk. Tracked files, app plists and unmatched output still undergo normal scope checks.
 
 For a previous “Worker changed unapproved paths” block, leave the worktree and build output intact. Update the extension in the original checkout, reload Pi and run `/orchestrate resume`. If the duplicate is verified and only approved edits remain, inspect the recovery proposal. Confirming reruns checks and independent review without restarting the worker or resetting the revision budget. Do not approve a proposal you don't recognize.
 

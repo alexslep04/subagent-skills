@@ -44,6 +44,8 @@ export function retryableCheck(record:RecordV1) {
   const {state,lastResult}=record;
   if (record.phase!=='blocked' || state.phase!=='blocked' || record.child || record.intent ||
       record.cleanupUnverified || record.recovered || record.unapprovedPaths?.length) return;
+  if (lastResult==='checked' && state.repairCheck && state.task?.checks.length &&
+      state.reason==='Verification failed after workspace repair') return 'check';
   if (lastResult!=='unavailable' && !(lastResult==='checked' && state.task &&
       state.reason==='Implementation attempts exhausted' && attemptsExhausted(state))) return;
   if (state.task) return state.task.checks.length ? 'check' : undefined;
@@ -115,6 +117,13 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     record.lastResult === 'error' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`) &&
     snapshot.head === record.head && snapshot.paths.length > 0 &&
     !!state.task?.checks.length && snapshot.paths.every(path=>inScope(path,state.task!.scope));
+  if (scopedWorker && (state.reason==='implement: Session or workspace verification failed.' ||
+      state.reason==='Verified build output quarantined; fresh verification required.') &&
+      record.reason===state.reason && !record.unapprovedPaths?.length &&
+      snapshot.tree===state.snapshot && !actual.changed?.length) {
+    return {kind:'inspect',reason:'Verify unchanged work? Failure stops without another worker. Success requires independent review.',
+      invalidated:['checks','review'],proposed:{...state,repairCheck:true,phase:'check',sequence:state.sequence+1,evidence:[],reason:undefined}};
+  }
   const generated = snapshot.generated ?? [];
   const artifact = scopedWorker && state.reason === 'Worker changed unapproved paths' &&
     !record.unapprovedPaths?.length && generated.some(file => {

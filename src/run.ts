@@ -1,7 +1,7 @@
 import { diagnosticReader } from './diagnostics.ts';
-import { checkPath, readyCheck, testCounts, toolchainIssue } from './checks.ts';
+import { checkPath, readyCheck, swiftScratch, testCounts, toolchainIssue } from './checks.ts';
 import { createHash } from 'node:crypto';
-import { changedPaths, checkpoint, inScope, inspect, type Snapshot, type Workspace } from './git.ts';
+import { changedPaths, checkpoint, DiffLimitError, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
 import { launch, type Job } from './pi.ts';
 import { SessionError } from './protocol.ts';
@@ -38,7 +38,10 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
       const check = ctx.checks[name];
       if (!Object.hasOwn(ctx.checks, name) || !check) return { kind: 'error', reason: 'Unapproved check' };
       if (!await checkPath(cwd,check)) return {kind:'error',reason:name+': unsafe package or project path'};
-      const {argv,blocker} = readyCheck(check);
+      const ready=readyCheck(check);
+      const scratch=swiftScratch(check);
+      const argv=scratch ? [...ready.argv,'--scratch-path',scratch] : ready.argv;
+      const blocker=ready.blocker;
       const unavailable = (reason:string):Outcome => ({
         kind:'unavailable',id:action.id,snapshot:before.tree,reason:name+': '+reason,
       });
@@ -101,6 +104,7 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
     `You are the assigned ${action.key.stage} agent, not a coordinator. Apply only the stage criteria below.`,
     'Use the supplied JSON context and inline workspace diff in place of template placeholders and diff files.',
     'The controller owns checks, commits and delegation. Never commit, push, merge, or dispatch agents.',
+    'For local Swift tests use a platform-specific --scratch-path under the package .build directory. Never use the workspace root or share Linux and Windows output.',
     action.instructions, JSON.stringify(context), 'Workspace diff:', before.diff,
   ].join('\n');
   const result = await (ctx.agent ?? launch)({ ...ctx.resources, cwd, prompt, model: action.model, key: action.key }, signal, hooks);
@@ -118,13 +122,13 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   }
   if (!prior || !ctx.resume) throw Error('No checkpoint to resume');
   if (prior.policyDigest !== policyDigest) throw Error('Approved check or resource policy changed');
-  const snapshot = await inspect(prior.ws, base(prior.state, prior.ws));
+  const snapshot = await inspect(prior.ws, base(prior.state, prior.ws),false);
   const process = prior.child ? await processStatus(prior.child.pid) :
     prior.phase === 'running' && prior.intent && prior.intent.kind !== 'checkpoint' ? 'unknown' : 'clear';
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
   const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
   if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
-  const choice=await ctx.resume.confirm({ ...proposal, diff: snapshot.diff.slice(0,2000) });
+  const choice=await ctx.resume.confirm({ ...proposal, diff: (await reviewDiff(prior.ws,snapshot)).slice(0,2000) });
   if (!choice || (proposal.modeChoice==='required' && choice!=='autonomous')) return null;
   const state=proposal.proposed;
   if (choice==='autonomous') {
@@ -161,10 +165,18 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       if (signal.aborted) { await save({ phase: 'paused' }); return state; }
       const final = action.kind === 'final-review' || action.kind === 'final-check';
       const baseline = final ? ws.baseline : base(state, ws);
-      const before = await inspect(ws, baseline);
+      const before = await inspect(ws, baseline,false);
       if (before.head !== record.head || before.tree !== state.snapshot) {
         await save({ phase: 'interrupted', reason: 'Workspace changed between stages' });
         return state;
+      }
+      if ('key' in action) {
+        try { before.diff=await reviewDiff(ws,before); }
+        catch (error) {
+          if (!(error instanceof DiffLimitError)) throw error;
+          await save({phase:'interrupted',reason:error.message});
+          return state;
+        }
       }
       if (signal.aborted) { await save({ phase: 'paused' }); return state; }
       const id = 'key' in action ? action.key.attemptId : action.id;
@@ -177,7 +189,7 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
         outcome = await execute(ctx, record, action, before, signal, {
           onSpawn: child => save({ child }), onStdout: ctx.onActivity, onStderr: ctx.onActivity,
         });
-        after = await inspect(ws, baseline);
+        after = await inspect(ws, baseline,false);
       } catch (error) {
         const uncertain = error instanceof Error && error.message.includes('recovery-required');
         if (uncertain || action.kind === 'checkpoint' || signal.aborted) {

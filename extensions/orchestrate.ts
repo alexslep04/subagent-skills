@@ -3,17 +3,18 @@ import { resolvePlanContext } from '../src/plan-context.ts';
 import { readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { getAgentDir, getPackageDir, type ExtensionAPI, type ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
-import { discoverChecks, readyCheck } from '../src/checks.ts';
+import { discoverChecks, readyCheck, swiftScratch } from '../src/checks.ts';
 import { git, openWorkspace, startingPoint } from '../src/git.ts';
 import { configure, file, infer, methodologies, models, settings, settingsSummary } from '../src/host.ts';
 import { initial, type State } from '../src/loop.ts';
 import { prepare, type Approval } from '../src/prepare.ts';
 import { ensureGit, requireReady } from '../src/readiness.ts';
+import { resetOptions, resetRun } from '../src/reset.ts';
 import { drive, type RunContext } from '../src/run.ts';
 import { openStore, type Store } from '../src/store.ts';
 import { clean, deferredSummary, label, render, resumeImpact, resumeSummary, status, validationSummary, type SafeEvent } from '../src/view.ts';
 
-const actions = ['setup','validate','start','status','pause','resume'];
+const actions = ['setup','validate','start','status','pause','resume','reset'];
 const widget = 'subagent-skills';
 const pauseMessage = 'Run /orchestrate pause before changing the workspace.';
 type Saved = Approval & { path: string; inferred?: RunContext['checks'] };
@@ -63,7 +64,8 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     run.resume = { sourceFingerprint: await fingerprint(cached.path), instructions,
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
-        const summary = resumeSummary(prior,proposal);
+        const scratch=Object.values(config.checks).map(check=>swiftScratch(check)).filter(Boolean);
+        const summary = resumeSummary(prior,proposal)+(scratch.length?'\nSwift scratch: '+scratch.join(', '):'');
         const selection = proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
         const autonomous = 'Continue in autonomous mode';
         const options = proposal.modeChoice==='required' ? [] : [selection];
@@ -249,6 +251,17 @@ export function register(pi: ExtensionAPI, options: Options) {
         if (action === 'setup' && !await ensureGit(ctx.cwd,ctx.ui,controller.signal)) return;
         if (action === 'validate' || action === 'start') await requireReady(ctx.cwd,arg ? resolve(ctx.cwd,arg) : undefined);
         const store = await openStore(options.data,ctx.cwd);
+        if (action==='reset') {
+          const signal=controller.signal;
+          const choice=await ctx.ui.select('Reset orchestration',[...Object.values(resetOptions),'Cancel'],{signal});
+          const mode=(Object.keys(resetOptions) as (keyof typeof resetOptions)[]).find(key=>resetOptions[key]===choice);
+          if (!mode || signal.aborted) return;
+          const result=await resetRun(store,mode,async body=>{
+            if (signal.aborted) return false;
+            return await ctx.ui.confirm(resetOptions[mode]+'?',body.split('\n').map(clean).join('\n'),{signal}) && !signal.aborted;
+          });
+          return ctx.ui.notify(result?clean(result.message):'Reset cancelled. No changes made.');
+        }
         if (action === 'setup') return await configure(ctx,options.data,store.dir,controller.signal);
         const run = await execution(ctx,options,store,action,arg,controller.signal);
         if (!run || controller.signal.aborted) return;

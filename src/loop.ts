@@ -69,6 +69,7 @@ export type State = {
   feedback: string[];
   previousReview?: string[];
   workerStop?: true;
+  repairCheck?: true;
   evidence: string[];
   phase: Effect['kind'];
   reason?: string;
@@ -204,10 +205,12 @@ export function apply(state: State, outcome: Outcome): State {
       return { ...s, phase: s.plan.finalReview ? 'final-review' : 'complete', evidence: [summary] };
     }
     if (outcome.kind === 'checked' && !outcome.passed) {
+      if (s.repairCheck) return block({...s,feedback:[summary]},'Verification failed after workspace repair');
       if (s.workerStop) return block({...s,feedback:[summary]},'Verification failed after worker blocker');
       return revise(s, [summary], outcome.progress);
     }
     delete s.workerStop;
+    delete s.repairCheck;
     return { ...s, phase: 'review', evidence: [...s.evidence, summary] };
   }
   if (outcome.kind === 'saved' && effect.kind === 'checkpoint' && outcome.id === effect.id && outcome.commit.trim()) {

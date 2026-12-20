@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { swiftScratch } from './checks.ts';
 import { getSupportedThinkingLevels } from '@earendil-works/pi-ai';
 import type { ExtensionCommandContext as Context } from '@earendil-works/pi-coding-agent';
 import { discover, executionMode, resolve, setup, type Candidate, type Personal, type Project, type Settings } from './setup.ts';
@@ -67,7 +68,8 @@ export function settingsSummary({ roles, checks, executionMode='bounded' }: Sett
   lines.push(`Execution mode: ${executionMode}`);
   lines.push(`Automatic fallback: ${roles.fallbackEnabled ? 'enabled' : 'disabled'}`);
   for (const [id,check] of Object.entries(checks)) {
-    const command = [check.executable,...check.argv].map(arg=>/^[\w./:-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
+    const scratch=swiftScratch(check);
+    const command = [check.executable,...check.argv,...(scratch?['--scratch-path',scratch]:[])].map(arg=>/^[\w./:-]+$/.test(arg) ? arg : JSON.stringify(arg)).join(' ');
     lines.push(`Check ${id}: ${clean(command)}`);
   }
   return lines.join('\n');

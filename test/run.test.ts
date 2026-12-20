@@ -134,6 +134,30 @@ test('a split compiler diagnostic reaches the next worker and blocked status wit
   assert.doesNotMatch(JSON.stringify([prompts,saved]),/PRIVATE_LOG|tmp\\?\/private|BBBBBBBBBBBB/);
 });
 
+test('an oversized out-of-scope build blocks before a diff and permits only unchanged scoped verification after repair',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  let count=0;
+  ctx.agent=async job=>{
+    if (++count===1) await writeFile(join(ws.path,'B.txt'),'candidate');
+    else await writeFile(join(ws.path,'huge.txt'),'x'.repeat(17*1024*1024));
+    return {key:job.key,decision:'done',evidence:[]};
+  };
+  ctx.command=async()=>({state:'exited',code:1,signal:null});
+  await drive(ctx,fresh());
+  const record=(await store.read())!;
+  assert.deepEqual(record.unapprovedPaths,['huge.txt']);
+  const reason='implement: Session or workspace verification failed.';
+  const legacy={...record,reason,unapprovedPaths:undefined,state:{...record.state,reason}};
+  const snapshot=await inspect(ws,ws.baseline,false);
+  assert.equal(reconcile(legacy,{...resume,snapshot,process:'clear'}).kind,'blocked');
+  await (await import('node:fs/promises')).unlink(join(ws.path,'huge.txt'));
+  const actual:Observed={...resume,snapshot:await inspect(ws,ws.baseline),process:'clear'};
+  assert.partialDeepStrictEqual(reconcile(legacy,actual),{kind:'inspect',proposed:{phase:'check',evidence:[],attempt:2}});
+  for(const patch of [{reservations:[]},{recovered:true},{cleanupUnverified:true},{lastResult:'blocked'}]){
+    assert.equal(reconcile({...legacy,...patch},actual).kind,'blocked');
+  }
+});
+
 test('broken Swift SDK stops before spending a revision and never stores raw diagnostics',async t=>{
   const {ctx,ws,store}=await setup(t);
   let workers=0;
