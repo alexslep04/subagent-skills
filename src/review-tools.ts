@@ -11,13 +11,15 @@ export default function reviewTools(pi: ExtensionAPI) {
   });
   pi.registerTool({
     name:'request_changes', label:'Request changes',
-    description:'Send actionable review findings to the implementer. Exclude credentials and secrets.',
+    description:'Use for concrete defects, missing tests or unmet criteria the implementer can fix. Give actionable feedback without secrets.',
     parameters:Type.Object({feedback:Type.String({minLength:1})},{additionalProperties:false}),
     execute:async()=>recorded(),
   });
   pi.registerTool({
     name:'report_blocker', label:'Report review blocker',
-    description:'Signal that the review cannot be completed safely or needs clarification.',
-    parameters:Type.Object({}, {additionalProperties:false}), execute:async()=>recorded(),
+    description:'Only when safe review is impossible due to missing access, context or a human decision. Use request_changes for fixable findings.',
+    parameters:Type.Object({reason:Type.String({minLength:1,maxLength:300,pattern:'\\S',
+      description:'State what prevents review and what would unblock it in one sentence. No secrets, prompts or logs.'})},
+      {additionalProperties:false}), execute:async()=>recorded(),
   });
 }

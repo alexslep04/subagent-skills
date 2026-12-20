@@ -585,6 +585,96 @@ test('legacy implementation failure: offer existing scoped edits for fresh check
   assert.equal(await git(ws.path,'show','HEAD:B.txt'),'existing');
 });
 
+test('review blockers preserve evidence; only a repeated blocker permits a one-session alternate',async t=>{
+  const {ctx,state,ws,store}=await setup(t);
+  state.autonomy={stalls:1,fallback:false};
+  state.roles.fallback={provider:'fixture',id:'backup'};
+  const stages:string[]=[];
+  const reason='Reviewer reported a blocker: missing device authorization';
+  let checks=0;
+  ctx.command=async()=>{checks++;return {state:'exited',code:0,signal:null};};
+  ctx.agent=async job=>{
+    stages.push(job.key.stage+':'+job.model.id);
+    if (job.key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'candidate');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    assert.match(job.prompt,/unit passed/);
+    if(job.key.stage==='review' && job.model.id==='agent') return {key:job.key,decision:'blocked',reason};
+    return {key:job.key,decision:'approved'};
+  };
+  await drive(ctx,fresh());
+  const first=(await store.read())!;
+  assert.equal(first.reviewBlock?.count,1);
+  assert.match(status(first),/Reviewer:.*missing device authorization.*resume/s);
+  const actual:Observed={...resume,process:'clear',snapshot:await inspect(ws,ws.baseline)};
+  const old='Reviewer reported a blocker.';
+  const legacy={...first,reviewBlock:undefined,reason:old,state:{...first.state,reason:old}};
+  const proposal=reconcile(legacy,actual);
+  assert.ok('proposed' in proposal);
+  assert.match(proposal.reason,/unavailable/i);
+  assert.equal(proposal.proposed.phase,'review');
+  assert.deepEqual(proposal.proposed.evidence,first.state.evidence);
+  for(const patch of [{lastResult:'changes_requested'},{child:{pid:1,startedAt:1}},{reservations:[]},
+    {cleanupUnverified:true},{recovered:true},{unapprovedPaths:['other']},{state:{...legacy.state,evidence:[]}},
+    {state:{...legacy.state,workerStop:true as const}},{state:{...legacy.state,reason:'Worker reported a blocker'}}]){
+    assert.equal(reconcile({...legacy,...patch},actual).kind,'blocked');
+  }
+  for(const patch of [{head:'moved'},{tree:'edited'},{paths:['outside']}]) {
+    assert.equal(reconcile(first,{...actual,snapshot:{...actual.snapshot,...patch}}).kind,'blocked');
+  }
+  assert.equal(reconcile(first,{...actual,process:'unknown'}).kind,'blocked');
+  assert.equal(reconcile(first,{...actual,sourceFingerprint:'new'}).kind,'reprepare');
+  const alternate={provider:'fixture',id:'independent'};
+  const reviewers=[alternate,model,state.roles.fallback];
+  const retry={...ctx,start:undefined,resume:{...resume,reviewers}};
+  await assert.rejects(drive({...retry,resume:{...retry.resume,confirm:async()=>({reviewer:alternate})}},fresh()),/alternate/i);
+  assert.deepEqual(await store.read(),first);
+  await drive(retry,fresh());
+  const repeated=(await store.read())!;
+  assert.equal(repeated.reviewBlock?.count,2);
+  assert.deepEqual(repeated.state.autonomy,first.state.autonomy);
+  assert.equal(repeated.state.attempt,first.state.attempt);
+  assert.equal(checks,1);
+  for(const reviewer of [model,state.roles.fallback,{...alternate,id:'not-in-scope'}]){
+    await assert.rejects(drive({...retry,resume:{...retry.resume,confirm:async()=>({reviewer})}},fresh()),/alternate/i);
+  }
+  const done=await drive({...retry,resume:{...retry.resume,confirm:async p=>{
+    assert.deepEqual(p.alternates,[alternate]);
+    return {reviewer:alternate};
+  }}},fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(checks,2);
+  assert.deepEqual(stages,['implement:agent','review:agent','review:agent','review:independent','final:agent']);
+  assert.deepEqual(done.roles,state.roles);
+  assert.equal((await store.read())?.reviewBlock,undefined);
+});
+
+test('confirmed final reviewer retry does not repeat checks or implementation',async t=>{
+  const {ctx,ws,store}=await setup(t);
+  let calls=0,checks=0;
+  ctx.command=async()=>{checks++;return {state:'exited',code:0,signal:null};};
+  ctx.agent=async job=>{
+    if(job.key.stage==='implement'){
+      await writeFile(join(ws.path,'B.txt'),'candidate');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    if(job.key.stage==='final' && ++calls===1) return {key:job.key,decision:'blocked',reason:'Reviewer reported a blocker: missing context'};
+    return {key:job.key,decision:'approved'};
+  };
+  await drive(ctx,fresh());
+  const saved=(await store.read())!;
+  assert.equal(saved.reviewBlock?.stage,'final-review');
+  const done=await drive({...ctx,start:undefined,resume:{...resume,confirm:async p=>{
+    assert.ok('proposed' in p && p.proposed.phase==='final-review');
+    return true;
+  }}},fresh());
+  assert.equal(done.phase,'complete');
+  assert.equal(checks,2);
+  assert.equal(calls,2);
+  assert.equal((await store.read())!.reservations.length,4);
+});
+
 test('confirmed retry of a failed review uses the same checked tree, not another worker or check',async t=>{
   const {ctx,ws,store}=await setup(t);
   const stages:string[]=[];

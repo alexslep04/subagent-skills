@@ -1,12 +1,12 @@
 import { inScope, type Snapshot } from './git.ts';
 import { apply, attemptsExhausted, next, revise, stalledReason, stallLimit, type Plan, type State } from './loop.ts';
-import { legacyBlocker } from './protocol.ts';
+import { legacyBlocker, legacyReviewerBlocker } from './protocol.ts';
 import type { RecordV1 } from './store.ts';
 
 export type Inputs = Pick<Plan, 'sourceFingerprint' | 'instructions'>;
 export type Observed = Inputs & { snapshot: Snapshot; changed?: string[]; process: 'clear' | 'alive' | 'unknown' };
 type Impact = string[] | 'unknown';
-export type Recovery = { workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
+export type Recovery = { reviewStop?:RecordV1['reviewBlock']; workerHandoff?:boolean; modeChoice?: 'optional' | 'required'; affected?: Impact; changed?: string[]; invalidated?: string[] } & (
   | { kind: 'blocked' | 'reprepare'; reason: string }
   | { kind: 'continue' | 'inspect'; reason: string; proposed: State });
 
@@ -33,7 +33,8 @@ export function workerHandoff(record:RecordV1) {
   if (record.phase!=='blocked' || state.phase!=='blocked' || !state.task?.checks.length ||
       record.child || record.intent || record.cleanupUnverified || record.recovered ||
       record.unapprovedPaths?.length || record.reason!==state.reason) return false;
-  if (lastResult==='blocked') return (state.workerStop || state.reason===legacyBlocker) &&
+  if (lastResult==='blocked') return !record.reviewBlock && (state.reason===legacyBlocker ||
+    (state.workerStop && state.reason?.startsWith('Worker reported a blocker: '))) &&
     record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`);
   return !!state.workerStop && (lastResult==='unavailable' ||
     (lastResult==='checked' && state.reason==='Verification failed after worker blocker'));
@@ -64,6 +65,24 @@ export function continuationChoice(record:RecordV1) {
   if (lastResult==='changes_requested' && record.reservations.includes(`${state.plan.runId}:${state.sequence-1}`)) return 'required';
 }
 
+// A terminal blocker is not a failed session or a change request. Only the
+// controller's previous review reservation and matching evidence permit retry.
+export function reviewerStop(record:RecordV1):RecordV1['reviewBlock'] {
+  const {state,reviewBlock}=record;
+  if (record.phase!=='blocked' || state.phase!=='blocked' || record.lastResult!=='blocked' ||
+      record.reason!==state.reason || state.workerStop || record.child || record.intent || record.retryReview ||
+      record.cleanupUnverified || record.recovered || record.unapprovedPaths?.length ||
+      !record.reservations.includes(state.plan.runId+':'+(state.sequence-1))) return;
+  const stage=state.task?'review':'final-review';
+  if (!state.task && (!state.plan.finalReview || state.history.length!==state.plan.tasks.length)) return;
+  const checks=state.task?.checks ?? state.plan.finalChecks;
+  const expected=checks.length ? checks.map(name=>name+' passed').join('; ') : 'No checks configured; verification not executed';
+  if (state.evidence.at(-1)!==expected) return;
+  if (!reviewBlock && state.reason===legacyReviewerBlocker) return {stage,count:1,reviewer:state.roles.reviewer};
+  if (reviewBlock?.stage===stage && Number.isSafeInteger(reviewBlock.count) && reviewBlock.count>0 &&
+      state.reason?.startsWith('Reviewer reported a blocker: ')) return reviewBlock;
+}
+
 // Pure proposal only. The driver must obtain confirmation before persisting or executing it.
 export function reconcile(record: RecordV1, actual: Observed): Recovery {
   const { state, intent } = record;
@@ -88,6 +107,16 @@ export function reconcile(record: RecordV1, actual: Observed): Recovery {
     }
     return {kind:'inspect',reason:'Recheck the environment and dispatch the pending worker only if ready?',
       proposed:{...state,phase:'implement',reason:undefined}};
+  }
+  const reviewStop=reviewerStop(record);
+  if (reviewStop) {
+    if (snapshot.head!==record.head || snapshot.tree!==state.snapshot || actual.changed?.length ||
+        (state.task && (!snapshot.paths.length || !snapshot.paths.every(path=>inScope(path,state.task!.scope))))) {
+      return {kind:'blocked',reason:'Workspace changed since verification. Cannot retry the blocked review.'};
+    }
+    const reason=state.reason===legacyReviewerBlocker?'Original reviewer explanation unavailable (legacy run).':state.reason!;
+    return {kind:'inspect',reviewStop,reason,
+      proposed:{...state,phase:reviewStop.stage,sequence:state.sequence+1,reason:undefined}};
   }
   const modeChoice=continuationChoice(record);
   const handoff=workerHandoff(record);

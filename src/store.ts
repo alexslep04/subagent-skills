@@ -20,6 +20,7 @@ export type RecordV1 = {
   lastResult?: string;
   unapprovedPaths?: string[];
   retryReview?: 'review' | 'final-review';
+  reviewBlock?: {stage:'review'|'final-review';count:number;reviewer:State['roles']['reviewer']};
   recovered?: boolean;
   cleanupUnverified?: boolean;
   reason?: string;

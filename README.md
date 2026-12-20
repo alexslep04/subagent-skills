@@ -155,6 +155,12 @@ After repairing the environment, use `/orchestrate resume` to confirm rerunning 
 
 **Worker blockers:** Inspect the workspace shown by `/orchestrate status --details` and resolve the concern first. Older runs do not retain the original explanation. For unchanged, in-scope edits with approved checks, use `/orchestrate resume` → **Retry verification only** and confirm separately. Cancel if unsure. Failed verification stops without a worker retry. Success returns to normal independent review and execution. Reviewer blockers cannot be cleared this way.
 
+**Reviewer blockers:** Reviewers use `request_changes` for actionable defects and missing tests. When access, missing context or a human decision prevents safe review, `report_blocker` requires a brief non-sensitive reason. Status shows a sanitized line; legacy checkpoints cannot recover the original explanation.
+
+Inspect and resolve the concern before choosing `/orchestrate resume` → **Retry independent review**. For an unchanged task or final snapshot with matching verification evidence, this opens a fresh read-only review without repeating implementation or checks. It preserves prior review feedback, attempts and stalls. A retry never counts as approval. Changes requested by the new reviewer follow the usual revision limits.
+
+After two consecutive blockers on the same review, **Choose another reviewer** is available if Pi has a different eligible model in scope. The configured reviewer, worker and fallback models are excluded as alternatives. Confirm sharing workspace access and review context with the selected provider for one session only. This does not change saved roles or authorize another automatic retry.
+
 If a review session fails or finishes without a decision, use `/orchestrate resume` to confirm a new reviewer session on the unchanged checked snapshot. This includes older `review failed; inspect provider, executable or workspace` errors. No worker is repeated just to retry review. A changed snapshot, explicit blocker or uncertain process cleanup cannot use this shortcut.
 
 For older runs blocked with `implement failed; inspect provider, executable or workspace`, `/orchestrate resume` can offer to verify existing edits if the original branch and HEAD are intact, approved checks exist, and the changes are confined to the unapproved task. Inspect the diff before confirming. This does not assume the previous worker succeeded or restore its conversation.

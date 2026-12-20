@@ -23,7 +23,7 @@ const options = { cwd:f.root, env, windowsHide:true };
 const method = process.argv[2] ? 'Superpowers' : 'plan-only';
 const guided = method === 'Superpowers';
 const taskPlan = {tasks:[{id:'one',requirements:'write demo.txt and verify with `node --test`',scope:['demo.txt'],acceptance:['scripted'],dependsOn:[],checks:['unit']}],completion:['done'],finalChecks:['unit']};
-let requests = 0, reviewer = false, failure, exerciseBlocker = false, omitDecision = guided;
+let requests = 0, reviewer = false, failure, exerciseBlocker = false, reviewBlocked = true, omitDecision = guided;
 const submissions = [];
 const stages = [];
 const server = createServer(async (req,res) => {
@@ -59,7 +59,8 @@ const server = createServer(async (req,res) => {
       assert.ok(body.tools.every(t=>['read','grep','ls','find','approve_task','request_changes','report_blocker'].includes(t.function.name)));
     }
     const result = worker ? 'I wrote demo.txt. Ready for review.' : 'The change meets the requirements.';
-    const fn = !worker ? {name:'approve_task',arguments:'{}'} : exerciseBlocker ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device confirmation needed'})} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
+    const fn = !worker && reviewBlocked ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device access required'})}
+      : !worker ? {name:'approve_task',arguments:'{}'} : exerciseBlocker ? {name:'report_blocker',arguments:JSON.stringify({reason:'Device confirmation needed'})} : {name:'write',arguments:JSON.stringify({path:'demo.txt',content:'scripted\n'})};
     const delta = tool ? {role:'assistant',tool_calls:[{index:0,id:'call_worker',type:'function',function:fn}]} : {role:'assistant',content:result};
     respond(res,delta,tool);
   } catch (e) { failure=e; res.writeHead(400); res.end(); }
@@ -145,6 +146,11 @@ try {
     notes.length=0;
     await command('retry','resume');
   }
+  await until(()=>notes.some(n=>n.startsWith('blocked')));
+  assert.match(notes.at(-1),/Reviewer reported a blocker: Device access required/);
+  reviewBlocked=false;
+  notes.length=0;
+  await command('retry-review-blocker','resume');
   await until(()=>notes.some(n=>n.startsWith('complete') || n.startsWith('blocked') || n.startsWith('interrupted')));
   assert.ok(reviewer && notes.some(n=>n.startsWith('complete')));
   assert.deepEqual(submissions,guided ? ['suggest_models','submit_plan'] : []);

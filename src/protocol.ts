@@ -1,5 +1,6 @@
 import { safeDetail } from './diagnostics.ts';
 
+export const legacyReviewerBlocker='Reviewer reported a blocker.';
 export const legacyBlocker='Worker reported a blocker; inspect the task and workspace.';
 export type AssignmentKey = {
   runId: string;
@@ -43,7 +44,10 @@ function decision(name: string, args: unknown, key: AssignmentKey): Result | und
   if (name === 'request_changes' && count === 1 && text(args.feedback)) {
     return {key,decision:'changes_requested',feedback:[args.feedback]};
   }
-  if (name === 'report_blocker' && !count) return {key,decision:'blocked',reason:'Reviewer reported a blocker.'};
+  if (name==='report_blocker' && count===1 && text(args.reason) && args.reason.length<=300) {
+    const detail=safeDetail(args.reason);
+    if (detail) return {key,decision:'blocked',reason:'Reviewer reported a blocker: '+detail};
+  }
 }
 
 // Parse the host's event transport only, never an assistant's written reply.

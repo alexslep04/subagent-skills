@@ -29,7 +29,10 @@ test('only an executed decision binds to the controller assignment, never the wr
     assert.deepEqual(await parse(call('read')+approve+reply('## Looks good'),expected),{key:expected,decision:'approved'});
     assert.deepEqual(await parse(call('request_changes',{feedback:'修正✨\u2028line 2'})+reply(''),expected),
       {key:expected,decision:'changes_requested',feedback:['修正✨\u2028line 2']});
-    assert.equal((await parse(call('report_blocker')+reply('approved'),expected)).decision,'blocked');
+    const stopped=await parse(call('report_blocker',{reason:'Need device access. token=TOP_SECRET\nPRIVATE_LOG'})+reply('approved'),expected);
+    assert.equal(stopped.decision,'blocked');
+    assert.match(stopped.reason,/Reviewer reported a blocker: Need device access/);
+    assert.doesNotMatch(JSON.stringify(stopped),/TOP_SECRET|PRIVATE_LOG/);
   }
 });
 for (const [name,body] of Object.entries({
@@ -46,6 +49,16 @@ for (const [name,body] of Object.entries({
   'unfinished turn':approve+reply()+line({type:'turn_start'}),
   ...Object.fromEntries(['length','error','aborted','toolUse'].map(stop=>[stop,approve+reply('done',stop)])),
 })) test(`rejects ${name}`,async()=>{await assert.rejects(parse(body));});
+
+test('review blockers require one specific, bounded, successfully recorded reason',async()=>{
+  for(const args of [{},{reason:''},{reason:'   '},{reason:'\nPRIVATE'},{reason:'x'.repeat(301)},
+    {reason:'Needs access',extra:true},{reason:42},{reason:'\x1b[0m'}]) {
+    await assert.rejects(parse(call('report_blocker',args)+reply()));
+  }
+  for(const body of [call('report_blocker',{reason:'Needs permission'},true),
+    call('report_blocker',{reason:'Needs permission'},false,'wrong'),
+    call('report_blocker',{reason:'Needs permission'})+approve]) await assert.rejects(parse(body+reply()));
+});
 
 test('retry before decision can settle; incomplete streams cannot approve',async()=>{
   const retry=reply('','error')+line({type:'agent_end',willRetry:true})+line({type:'auto_retry_start'})+line({type:'agent_start'});

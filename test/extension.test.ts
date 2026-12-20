@@ -449,6 +449,48 @@ for (const stop of ['pause','reload','new','quit']) test(`responsive while worki
   assert.equal((await f.store.read())?.phase, 'paused');
 });
 
+test('review retry shows the reason and requires explicit one-time model disclosure consent after repeated stops',{timeout:30000},async t=>{
+  const f=await fixture(t);
+  const stages:string[]=[];
+  const agent:RunContext['agent']=async job=>{
+    stages.push(job.model.id);
+    if(job.key.stage==='implement'){
+      await writeFile(join(job.cwd,'one.txt'),'work');
+      return {key:job.key,decision:'done',evidence:[]};
+    }
+    return job.model.id==='second'?{key:job.key,decision:'approved'}:
+      {key:job.key,decision:'blocked',reason:'Reviewer reported a blocker: Need device access'};
+  };
+  const p=f.session(agent);
+  await p.command('setup');
+  await p.command('start '+f.source);
+  for(let i=0;i<160 && !p.notes.some(n=>n.startsWith('blocked'));i++) await new Promise(r=>setTimeout(r,60));
+  const retry=f.session(agent);
+  await retry.command('resume');
+  for(let i=0;i<160 && !retry.notes.length;i++) await new Promise(r=>setTimeout(r,60));
+  const prior=(await f.store.read())!;
+  assert.equal(prior.reviewBlock?.count,2);
+  for(const consent of [false,true]){
+    const session=f.session(agent);
+    Object.assign(session.ctx.modelRegistry,{getAvailable:()=>[model,{...model,id:'second'}]});
+    const dialogs:string[]=[];
+    session.ctx.ui.select=async(title,options)=>{
+      dialogs.push(title);
+      if(options.includes('Retry independent review'))return 'Choose another reviewer';
+      return options.find(o=>o.includes('fixture/second'));
+    };
+    session.ctx.ui.confirm=async(title,body)=>{dialogs.push(title,body);return consent;};
+    await session.command('resume');
+    for(let i=0;i<160 && !session.notes.length;i++) await new Promise(r=>setTimeout(r,60));
+    assert.match(dialogs[0]!,/Need device access/);
+    assert.match(dialogs.join(' '),/fixture\/second/);
+    assert.match(dialogs.join(' '),/diff/i);
+    if(!consent) assert.deepEqual(await f.store.read(),prior);
+    else assert.equal((await f.store.read())?.phase,'complete');
+  }
+  assert.deepEqual(stages,['agent','agent','agent','second']);
+});
+
 test('resume summarizes a failed review, hides the diff until requested and cancels without relaunch', { timeout: 20000 }, async t=>{
   const f=await fixture(t);
   const p=f.session(async job=>{

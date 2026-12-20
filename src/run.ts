@@ -4,7 +4,7 @@ import { verify } from './verification.ts';
 import { createHash } from 'node:crypto';
 import { changedPaths, checkpoint, DiffLimitError, inScope, inspect, reviewDiff, type Snapshot, type Workspace } from './git.ts';
 import { apply, next, usingFallback, type Effect, type Outcome, type State } from './loop.ts';
-import { launch, type Job } from './pi.ts';
+import { launch, type Binding, type Job } from './pi.ts';
 import { SessionError } from './protocol.ts';
 import { processStatus, runProcess, type ProcessHooks, type ProcessSpec } from './process.ts';
 import { reconcile, type Inputs, type Recovery } from './recover.ts';
@@ -14,7 +14,11 @@ export type RunContext = {
   store: Store;
   start?: { ws: Workspace | (() => Promise<Workspace>); state: State };
   onActivity?: () => void;
-  resume?: Inputs & { confirm: (proposal: Recovery & { diff?: string }) => Promise<boolean | 'autonomous'> };
+  resume?: Inputs & {
+    reviewers?: Binding[];
+    confirm: (proposal: Recovery & { diff?: string; alternates?: Binding[] }) =>
+      Promise<boolean | 'autonomous' | {reviewer:Binding}>;
+  };
   resources: Pick<Job, 'entrypoint' | 'extensions' | 'skills' | 'workerTools'>;
   checks: Record<string, Pick<ProcessSpec, 'executable' | 'argv'>>;
   agent?: typeof launch;
@@ -73,7 +77,12 @@ async function execute(ctx: RunContext, record: RecordV1, action: Action, before
   return { kind: 'result', result, snapshot: before.tree };
 }
 
-async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 | null> {
+function alternateReviewers(roles:State['roles'],catalog:Binding[]) {
+  return catalog.filter(candidate=>![roles.worker,roles.fallback,roles.reviewer].some(model=>
+    model && model.provider===candidate.provider && model.id===candidate.id));
+}
+
+async function loadRun(ctx: RunContext, policyDigest: string): Promise<(RecordV1 & {alternate?:Binding}) | null> {
   const prior = await ctx.store.read();
   if (ctx.start) {
     const { state } = ctx.start;
@@ -90,9 +99,18 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   const changed = snapshot.tree === prior.state.snapshot ? [] : await changedPaths(prior.ws, prior.state.snapshot, snapshot.tree);
   const proposal = reconcile(prior, { ...ctx.resume, snapshot, process, changed });
   if (!('proposed' in proposal)) throw Object.assign(Error(proposal.reason), { recovery: proposal });
-  const choice=await ctx.resume.confirm({ ...proposal, diff: (await reviewDiff(prior.ws,snapshot)).slice(0,2000) });
+  const alternates=proposal.reviewStop && proposal.reviewStop.count>=2
+    ? alternateReviewers(prior.state.roles,ctx.resume.reviewers ?? []) : [];
+  const choice=await ctx.resume.confirm({ ...proposal, alternates:[...alternates],
+    diff: (await reviewDiff(prior.ws,snapshot)).slice(0,2000) });
   if (!choice || (proposal.modeChoice==='required' && choice!=='autonomous')) return null;
   const state=proposal.proposed;
+  let alternate:Binding|undefined;
+  if (typeof choice==='object') {
+    const selected=choice.reviewer;
+    alternate=alternates.find(m=>m.provider===selected.provider && m.id===selected.id && m.thinking===selected.thinking);
+    if (!alternate) throw Error('Unauthorized alternate reviewer');
+  }
   if (choice==='autonomous') {
     if (!proposal.modeChoice) throw Error('Mode change not available for this recovery');
     state.autonomy={stalls:0,fallback:usingFallback(prior.state),best:prior.state.autonomy?.best,
@@ -101,7 +119,8 @@ async function loadRun(ctx: RunContext, policyDigest: string): Promise<RecordV1 
   }
   const touched = state.history.length > prior.state.history.length && prior.state.task
     ? { ...prior.touched, [prior.state.task.id]: snapshot.paths } : prior.touched;
-  return { ...prior, state, phase: 'ready', head: snapshot.head, touched,
+  return { ...prior, state, phase: 'ready', head: snapshot.head, touched, alternate,
+    reviewBlock:proposal.reviewStop ?? prior.reviewBlock,
     intent: undefined, child: undefined, reason: undefined, retryReview: undefined, unapprovedPaths: undefined };
 }
 
@@ -111,7 +130,10 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
     const policy = createHash('sha256').update(JSON.stringify([ctx.resources,ctx.checks])).digest('hex');
     const loaded = await loadRun(ctx, policy);
     if (!loaded) return (await ctx.store.read())!.state;
-    let record: RecordV1 = loaded;
+    // Never persist an alternate authorization. It is valid for just the
+    // next approved review, not a restart, another task or the final review.
+    const {alternate,...checkpointRecord}=loaded;
+    let record: RecordV1 = checkpointRecord;
     async function save(patch: Partial<RecordV1>) {
       record = { ...record, ...patch };
       await ctx.store.save(lease, record);
@@ -120,6 +142,8 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
     while (true) {
       const { state, ws } = record;
       const action = next(state);
+      if (alternate && state.sequence===loaded.state.sequence &&
+          (action.kind==='review' || action.kind==='final-review')) action.model=alternate;
       if (action.kind === 'complete' || action.kind === 'blocked') {
         await save({ phase: action.kind, reason: state.reason });
         return state;
@@ -200,6 +224,9 @@ export async function drive(ctx: RunContext, signal: AbortSignal): Promise<State
       const updated = apply(state, outcome);
       const touched = action.kind === 'checkpoint' ? { ...record.touched, [action.taskId]: before.paths } : record.touched;
       await save({ state: updated, head: after.head, phase: 'ready', touched, unapprovedPaths, intent: undefined, child: undefined,
+        reviewBlock:(action.kind==='review' || action.kind==='final-review') &&
+          outcome.kind==='result' && outcome.result.decision==='blocked' && updated.reason===outcome.result.reason
+          ? {stage:action.kind,count:(record.reviewBlock?.count ?? 0)+1,reviewer:action.model} : undefined,
         retryReview: outcome.kind === 'error' && (action.kind === 'review' || action.kind === 'final-review') ? action.kind : undefined,
         lastResult: outcome.kind === 'result' ? outcome.result.decision : outcome.kind });
     }

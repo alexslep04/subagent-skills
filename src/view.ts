@@ -1,7 +1,7 @@
 import { basename } from 'node:path';
 import { next, stallLimit, usingFallback, type Plan, type State } from './loop.ts';
 import type { Settings } from './setup.ts';
-import { continuationChoice, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
+import { continuationChoice, reviewerStop, workerHandoff, retryableCheck, type Recovery } from './recover.ts';
 import type { Binding } from './pi.ts';
 import type { RecordV1 } from './store.ts';
 
@@ -72,7 +72,10 @@ export function resumeSummary(prior: RecordV1, proposal: Resume) {
   const title = state.task ? `Task ${state.history.length+1}/${state.plan.tasks.length} · ${brief(state.task.id,40)}` : 'Final verification';
   const retryReview = prior.phase === 'blocked' && (action.kind === 'review' || action.kind === 'final-review');
   const lines = [`Resume · ${title}`];
-  if (retryReview) {
+  if (proposal.reviewStop) {
+    lines.push('Review blocked · '+proposal.reviewStop.count,clean(proposal.reason),
+      'Unchanged snapshot. Retry independent review without repeating checks or implementation.');
+  } else if (retryReview) {
     lines.push(action.kind === 'review' ? 'Retry review' : 'Retry final review',
       'Unchanged since verification. Only the reviewer will restart.');
   } else {
@@ -107,7 +110,10 @@ export function status(record: RecordV1 | null, details = false) {
   const action = next(state);
   const progress = `${state.history.length}/${plan.tasks.length} tasks`;
   const lines = [[phase, task && brief(task.id,40), progress].filter(Boolean).join(' · ')];
-  if ('model' in action && action.kind !== 'implement') {
+  const review=reviewerStop(record);
+  if (review) {
+    lines.push('Reviewer: '+label(review.reviewer)+' · blocked '+review.count+' time(s)');
+  } else if ('model' in action && action.kind !== 'implement') {
     lines.push(`Reviewer: ${label(action.model)}`);
   } else if (task) {
     const fallback=usingFallback(state) && roles.fallback;
@@ -118,7 +124,10 @@ export function status(record: RecordV1 | null, details = false) {
   if (action.kind !== 'blocked' && action.kind !== 'complete') lines.push('Stage: '+action.kind);
   if (reason) lines.push('Reason: '+clean(reason).slice(0,240));
   const choice=continuationChoice(record);
-  if (workerHandoff(record)) {
+  if (review) {
+    if (!record.reviewBlock) lines.push('Original explanation unavailable (legacy run).');
+    lines.push('Next: Inspect the blocker, then /orchestrate resume to retry independent review.');
+  } else if (workerHandoff(record)) {
     if (state.feedback[0] && state.task?.checks.some(name=>state.feedback[0]!.startsWith(name+' failed (exit '))) {
       lines.push(brief(state.feedback[0],details ? 320 : 160));
     }

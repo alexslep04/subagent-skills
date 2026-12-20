@@ -59,7 +59,7 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
     ...(tools.length ? ['--tools', tools.join(',')] : ['--no-tools'])];
   const stdin = `${job.prompt}\nIgnore any template reporting format. ` + (worker
     ? 'If blocked or missing required context, call report_blocker with a concise, non-sensitive reason and stop.'
-    : 'After inspection, record your decision once with approve_task, request_changes or report_blocker. This is your last tool action.');
+    : 'After inspection make exactly one final tool call: approve_task if all criteria are met, request_changes for actionable defects or missing tests, or report_blocker only when review is impossible. Give a short, non-sensitive reason naming the missing prerequisite and how to resolve it.');
   const stream = new PassThrough();
   const invalid = new AbortController();
   const result = readResult(stream, key, model).catch((error: unknown) => { invalid.abort(); return { error }; });

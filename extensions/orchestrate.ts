@@ -62,19 +62,39 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
     const instructions = method ? [method.implement,method.review,method.reReview,method.finalReview]
       .flatMap(t => t ? [{ path:t.path, fingerprint:sha(t.content) }] : []) : [];
     run.resume = { sourceFingerprint: await fingerprint(cached.path), instructions,
+      reviewers: models(ctx).catalog.map(({provider,id,thinking})=>({provider,id,thinking})),
       confirm: async proposal => {
         if (!('proposed' in proposal)) return false;
         const scratch=Object.values(config.checks).map(check=>swiftScratch(check)).filter(Boolean);
         const summary = resumeSummary(prior,proposal)+(scratch.length?'\nSwift scratch: '+scratch.join(', '):'');
-        const selection = proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
+        const selection = proposal.reviewStop ? 'Retry independent review' :
+          proposal.workerHandoff || proposal.modeChoice ? 'Retry verification only' : 'Resume';
+        const alternate='Choose another reviewer';
         const autonomous = 'Continue in autonomous mode';
         const options = proposal.modeChoice==='required' ? [] : [selection];
         if (proposal.modeChoice) options.push(autonomous);
+        if (proposal.alternates?.length) options.push(alternate);
         options.push('View details','Cancel');
         while (!signal.aborted) {
           const choice = await ui.select(summary,options,{signal});
           if (choice !== 'View details') {
             if (!choice || !options.includes(choice) || choice==='Cancel' || signal.aborted) return false;
+            let reviewer;
+            if (choice===alternate) {
+              const candidates=proposal.alternates!;
+              const labels=candidates.map((model,index)=>`${index+1}. ${label(model)}`);
+              const pick=await ui.select('Select a reviewer for this session only',[...labels,'Cancel'],{signal});
+              reviewer=candidates[labels.indexOf(pick ?? '')];
+              if (!reviewer || signal.aborted) return false;
+            }
+            if (proposal.reviewStop) {
+              const target=reviewer ?? prior.state.roles.reviewer;
+              if (!await ui.confirm('Retry independent review?',[
+                'Proceed only after inspecting the blocker and resolving any access, safety or approval concerns.',
+                'Share the task context, evidence and workspace diff with '+label(target)+' for one read-only review session.',
+                'The reviewer can inspect workspace files. Project roles will not change. This does not approve the work.',
+              ].join('\n'),{signal})) return false;
+            }
             if (proposal.workerHandoff && !await ui.confirm('Is the worker blocker resolved?',[
               'Confirm only after inspecting the workspace and resolving any safety or approval concerns.',
               'Run approved checks on unchanged work. Failure stops without a worker retry.',
@@ -87,7 +107,7 @@ async function execution(ctx: Context, options: Options, store: Store, action: s
             ].join('\n'),{signal})) return false;
             if (signal.aborted) return false;
             if (await fingerprint(cached.path) !== plan.sourceFingerprint) throw Error('Plan changed during resume');
-            return choice===autonomous ? 'autonomous' : true;
+            return reviewer ? {reviewer} : choice===autonomous ? 'autonomous' : true;
           }
           const details = [status(prior,true),proposal.reason,...resumeImpact(proposal),
             settingsSummary({...config,executionMode:prior.state.autonomy?'autonomous':'bounded'})];
