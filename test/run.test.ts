@@ -4,6 +4,8 @@ import {join} from 'node:path';
 import {writeFile} from 'node:fs/promises';
 import {repo,git} from './fixtures/repo.ts';
 import {openWorkspace,startingPoint} from '../src/git.ts';
+import {MissingDecision} from '../src/protocol.ts';
+import {reconcile} from '../src/recover.ts';
 import {initial} from '../src/loop.ts';
 import {drive,type RunContext} from '../src/run.ts';
 import {openStore,type RecordV2} from '../src/store.ts';
@@ -65,3 +67,32 @@ for(const scenario of ['stale approval','protected file','blocker','wrong key','
     assert.equal((await ctx.store.read())?.phase,'paused');
   });
 }
+
+for (const cancel of [true,false]) test(cancel?'cancelled worker preserves partial edits':'settled missing verdict can retry review',async t=>{
+  const ctx=await fixture(t);
+  const controller=new AbortController();
+  await drive({...ctx,agent:async({key,cwd},signal,hooks)=>{
+    await hooks.onSpawn!({pid:123,startedAt:1});
+    if (cancel) {
+      await writeFile(join(cwd,'partial.txt'),'unfinished');
+      controller.abort();
+      throw signal.reason;
+    }
+    if (key.stage==='implement') return {key,decision:'done',evidence:[]};
+    throw new MissingDecision('No verdict');
+  }},controller.signal);
+  const record=(await ctx.store.read())!;
+  assert.equal(record.phase,'paused');
+  assert.equal(record.state.workers,1);
+  const snapshot=await reconcile(record);
+  if (cancel) return assert.match(snapshot.diff,/unfinished/);
+  assert.equal(record.state.spent,1);
+  const stages:string[]=[];
+  await drive({...ctx,record,agent:async({key})=>{
+    stages.push(key.stage);
+    return {key,decision:'approved'};
+  }},new AbortController().signal);
+  assert.deepEqual(stages,['review']);
+  assert.equal(record.state.spent,2);
+  assert.equal(record.phase,'complete');
+});

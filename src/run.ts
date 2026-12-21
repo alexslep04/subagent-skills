@@ -2,7 +2,7 @@ import {randomUUID} from 'node:crypto';
 import {checkpoint,inspect} from './git.ts';
 import {reserve,type State} from './loop.ts';
 import {launch} from './pi.ts';
-import {matchesKey,type AssignmentKey} from './protocol.ts';
+import {matchesKey,SessionError,type AssignmentKey} from './protocol.ts';
 import {reconcile} from './recover.ts';
 import {protect} from './scope.ts';
 import type {Store,Lease,RecordV2} from './store.ts';
@@ -43,7 +43,20 @@ export async function drive(ctx:RunContext,signal:AbortSignal):Promise<State> {
       const result=await (ctx.agent??launch)({
         key,entrypoint:ctx.entrypoint,cwd:ws.path,model:worker?s.roles.worker:s.roles.reviewer,
         prompt,extensions:[],skills:[],workerTools:['read','grep','find','ls','bash','write','edit'],
-      },signal,{onSpawn:async child=>{record.child=child;await save();}});
+      },signal,{onSpawn:async child=>{record.child=child;await save();}}).catch(async error=>{
+        // Pi propagates session errors or the abort reason only after child cleanup.
+        // Never clear the child on uncertain cleanup or accept reviewer mutations.
+        if (error instanceof SessionError || (signal.aborted && error===signal.reason)) {
+          delete record.child;
+          if (worker) {
+            const partial=await inspect(ws,record.head);
+            if (partial.head!==record.head) throw Error('Worker changed HEAD.');
+            await protect(ws,partial,record.planPath);
+            record.tree=partial.tree;
+          }
+        }
+        throw error;
+      });
       delete record.child;
       if (!matchesKey(result.key,key)) throw Error('Unexpected assignment result.');
       const after=await inspect(ws,record.head);
@@ -73,10 +86,6 @@ export async function drive(ctx:RunContext,signal:AbortSignal):Promise<State> {
     }
   } catch (error) {
     const message=error instanceof Error?error.message:'Execution interrupted.';
-    if (!message.includes('recovery-required') && !record.recovered && record.phase==='running' &&
-        (signal.aborted || error instanceof Error && error.name==='AbortError')) {
-      delete record.child;
-    }
     record.phase='paused';
     record.reason=signal.aborted?'Paused by user.':message;
     await save();
