@@ -1,4 +1,3 @@
-import { swiftTestDuplicate } from './swift-artifact.ts';
 import { execFile } from 'node:child_process';
 import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,7 +6,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 export type Workspace = { root: string; path: string; branch: string; baseline: string };
-export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; generated?: string[]; diff: string };
+export type Snapshot = { base: string; head: string; headTree: string; parents: string[]; tree: string; paths: string[]; diff: string };
 
 export async function git(cwd: string, args: string[], index?: string) {
   const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: 'C' };
@@ -90,19 +89,6 @@ export function inScope(path: string, scope: string[]) {
   return scope.some(entry => entry !== '' && (entry === path || path.startsWith(entry.replace(/\/$/, '') + '/')));
 }
 
-// A clean diff is ambiguous. Look at the exact Git tree, never ignored files,
-// directories, gitlinks, symlinks or worker claims. This is only a candidate
-// for inspection: verification and an independent reviewer still decide.
-export async function hasScopedContent(ws:Workspace,tree:string,scope:string[]) {
-  if (!scope.length || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) return false;
-  const entries=await git(ws.path,['ls-tree','-r','-l','-z',tree,'--',...scope.map(p=>p.replace(/\/$/,''))]);
-  return entries.split('\0').some(entry=>{
-    if (!/^100(?:644|755) blob [a-f0-9]+ +[1-9]\d*\t/.test(entry)) return false;
-    const file=entry.slice(entry.indexOf('\t')+1);
-    return inScope(file,scope) && !/(?:^|\/)\.(?:gitignore|gitkeep|gitattributes)$/.test(file);
-  });
-}
-
 export async function changedPaths(ws: Workspace, oldTree: string, newTree: string): Promise<string[]> {
   if (![oldTree, newTree].every(id => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(id))) throw Error('Invalid snapshot ID');
   const names = await git(ws.path, ['diff','--no-renames','--no-ext-diff','--no-textconv','--name-only','-z',oldTree,newTree,'--']);
@@ -110,7 +96,7 @@ export async function changedPaths(ws: Workspace, oldTree: string, newTree: stri
 }
 
 export class DiffLimitError extends Error {
-  constructor() { super('Git diff exceeds 16 MiB. No partial review. Inspect generated output with /orchestrate reset.'); }
+  constructor() { super('Git diff exceeds 16 MiB. No partial review. Inspect the worktree.'); }
 }
 export async function reviewDiff(ws:Workspace, {base,tree}:Pick<Snapshot,'base'|'tree'>) {
   try {
@@ -134,27 +120,14 @@ export async function inspect(ws: Workspace, base: string, includeDiff=true): Pr
   try {
     await git(path, ['read-tree',head], index);
     await git(path, ['add','--all','--','.'], index);
-    let tree = (await git(path, ['write-tree'], index)).trim();
+    const tree = (await git(path, ['write-tree'], index)).trim();
     const paths = await changedPaths(ws, base, tree);
-    const generated:string[] = [];
-    for (const name of paths) {
-      if (!name.endsWith('Info.plist') || !await swiftTestDuplicate(path,name)) continue;
-      // Check the real index and both committed trees. Only edit our temporary index.
-      if (await git(path,['ls-files','--cached','--',name]) ||
-          await git(path,['ls-tree',head,'--',name]) ||
-          (base!==head && await git(path,['ls-tree',base,'--',name]))) continue;
-      generated.push(name);
-    }
-    if (generated.length) {
-      await git(path,['update-index','--force-remove','--',...generated],index);
-      tree = (await git(path,['write-tree'],index)).trim();
-    }
     const [diff, meta] = await Promise.all([
       includeDiff ? reviewDiff(ws,{base,tree}) : '',
       git(path, ['log','-1','--format=%T %P',head]),
     ]);
     const [headTree, ...parents] = meta.trim().split(' ');
-    return { base, head, headTree: headTree!, parents, tree, paths:paths.filter(p=>!generated.includes(p)), generated, diff };
+    return { base, head, headTree: headTree!, parents, tree, paths, diff };
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 

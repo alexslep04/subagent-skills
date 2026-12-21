@@ -7,16 +7,15 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { repo } from './fixtures/repo.ts';
 import { openWorkspace } from '../src/git.ts';
 import { initial } from '../src/loop.ts';
-import { openStore, type RecordV1 } from '../src/store.ts';
+import { openStore, type RecordV2 } from '../src/store.ts';
 
 async function fixture(t: TestContext) {
   const f = await repo();
   t.after(f.cleanup);
   const ws = await openWorkspace(f.root, 'fixture');
   const model = { id: 'stub', provider: 'fake' };
-  const state = initial({ version: 1, runId: 'fixture', sourceFingerprint: 'spec', baseline: 'tree',
-    methodology: 'none', instructions: [], tasks: [], finalChecks: [], completion: [] }, { worker: model, reviewer: model });
-  const record: RecordV1 = { version: 1, state, ws, phase: 'paused', reservations: [], head: ws.baseline, touched: {} };
+  const state=initial([{id:'a',instructions:'test'}],{worker:model,reviewer:model},2);
+  const record:RecordV2={version:2,state,ws,phase:'paused',head:ws.baseline,tree:'tree'};
   const userDir = join(f.dir, 'private');
   const main = await openStore(userDir, f.root);
   const linked = await openStore(userDir, ws.path);
@@ -60,8 +59,8 @@ test('partial replacement is ignored; damaged data only recovers as interrupted'
   await main.save(lease, record);
   await writeFile(join(main.dir,'current.json.tmp'), '{');
   assert.equal((await main.read())?.phase, 'paused');
-  await main.save(lease, { ...record, phase: 'running', reservations: ['fixture:1'] });
-  assert.deepEqual((await main.read())?.reservations, ['fixture:1']);
+  await main.save(lease, { ...record, phase: 'running', reason:'fixture:1' });
+  assert.deepEqual((await main.read())?.reason, 'fixture:1');
   const current = join(main.dir,'current.json');
   await writeFile(current, (await readFile(current,'utf8')).replace('running','complete'));
   const recovered = await main.read();

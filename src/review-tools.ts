@@ -10,13 +10,6 @@ export default function reviewTools(pi: ExtensionAPI) {
     parameters:Type.Object({}, {additionalProperties:false}), execute:async()=>recorded(),
   });
   pi.registerTool({
-    name:'request_evidence', label:'Request named test result',
-    description:'Only when no edits are needed and a named test result is missing. Repeats approved checks once, not arbitrary commands.',
-    parameters:Type.Object({testName:Type.String({pattern:'^[A-Za-z_]\\w{0,95}$',
-      description:'Bare test identifier only, no class, arguments, paths or secrets.'})},{additionalProperties:false}),
-    execute:async()=>recorded(),
-  });
-  pi.registerTool({
     name:'request_changes', label:'Request changes',
     description:'Use for concrete defects, missing tests or unmet criteria the implementer can fix. Give actionable feedback without secrets.',
     parameters:Type.Object({feedback:Type.String({minLength:1})},{additionalProperties:false}),

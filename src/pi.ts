@@ -15,7 +15,6 @@ export type Job = {
   key: AssignmentKey;
   model: Binding;
   prompt: string;
-  canConsult?:boolean;
   extensions: string[];
   skills: string[];
   workerTools: ('read' | 'grep' | 'find' | 'ls' | 'bash' | 'write' | 'edit')[];
@@ -52,23 +51,16 @@ export async function launch(job: Job, signal: AbortSignal, hooks: ProcessHooks)
       })) throw new SessionError('Exact Pi model unavailable in the child session. Check credentials and provider settings.');
 
   const worker = key.stage === 'implement';
-  const architect=key.stage==='architect';
-  const tools = architect?['read','grep','find','ls','guide_task','report_blocker']:worker ? [...job.workerTools,'report_blocker'] : ['read','grep','find','ls','approve_task','request_changes','request_evidence','report_blocker'];
-  if (job.canConsult && !architect) {
-    tools.push('ask_architect');
-    common.push('--extension',fileURLToPath(new URL('./ask-architect.ts',import.meta.url)));
-  }
-  const extension = architect?'./architect-tools.ts':worker ? './worker-blocker.ts' : './review-tools.ts';
+  const tools = worker ? [...job.workerTools,'report_blocker']
+    : ['read','grep','find','ls','approve_task','request_changes','report_blocker'];
+  const extension = worker ? './worker-blocker.ts' : './review-tools.ts';
   common.push('--extension',fileURLToPath(new URL(extension,import.meta.url)));
   const argv = [...common, '--mode', 'json', '--provider', model.provider, '--model', model.id,
     ...(model.thinking ? ['--thinking', model.thinking] : []),
     ...(tools.length ? ['--tools', tools.join(',')] : ['--no-tools'])];
-  const stdin = `${job.prompt}\nIgnore any template reporting format. ` + (architect
-    ? 'Inspect read-only. Call guide_task once with a concise recommendation, or report_blocker only for a genuine authorization or safety issue. No approval, secrets or logs.'
-    : worker
-    ? 'If blocked or missing required context, call report_blocker with a concise, non-sensitive reason and stop.'
-    : 'After inspection make exactly one final tool call: approve_task if all criteria are met, request_evidence for missing proof of a named test when no edits are needed (once per snapshot), request_changes for actionable defects or missing tests, or report_blocker only when review is impossible. Give a short, non-sensitive reason naming the missing prerequisite and how to resolve it.')+
-    (job.canConsult?' For engineering uncertainty or architectural deviations, use ask_architect instead of report_blocker, then stop.':'');
+  const stdin = job.prompt + (worker
+    ? '\nImplement and test in this worktree. Do not commit. Finish with a concise summary of changes, test results and gaps, without secrets. Call report_blocker if unable to proceed.'
+    : '\nInspect the work and tests read-only. Finish with exactly one decision tool: approve_task if satisfied, request_changes with actionable feedback for defects or missing proof, or report_blocker if review is impossible.');
   const stream = new PassThrough();
   const invalid = new AbortController();
   const result = readResult(stream, key, model).catch((error: unknown) => { invalid.abort(); return { error }; });

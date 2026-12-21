@@ -6,31 +6,24 @@ import { commonDirectory, type Workspace } from './git.ts';
 import type { State } from './loop.ts';
 
 export type Lease = { token: string; pid: number; host: string };
-export type RecordV1 = {
-  version: 1;
-  ws: Workspace;
-  state: State;
-  phase: 'ready' | 'running' | 'paused' | 'interrupted' | 'blocked' | 'complete';
-  head: string;
-  policyDigest?: string;
-  reservations: string[];
-  touched: Record<string, string[]>;
-  intent?: { id: string; kind: string; tree: string; head: string };
-  child?: { pid: number; startedAt: number };
-  lastResult?: string;
-  unapprovedPaths?: string[];
-  retryReview?: 'review' | 'final-review';
-  reviewBlock?: {stage:'review'|'final-review';count:number;reviewer:State['roles']['reviewer']};
-  recovered?: boolean;
-  cleanupUnverified?: boolean;
-  reason?: string;
+export type RecordV2 = {
+  version:2;
+  ws:Workspace;
+  state:State;
+  phase:'ready'|'running'|'paused'|'interrupted'|'complete';
+  head:string;
+  tree:string;
+  planPath?:string;
+  intent?:import('./protocol.ts').AssignmentKey;
+  child?:{pid:number;startedAt:number};
+  recovered?:boolean;
+  reason?:string;
 };
 export type Store = {
   dir: string;
-  activity?(lease:Lease,record:RecordV1):Promise<void>;
   claim(): Promise<Lease>;
-  read(): Promise<RecordV1 | null>;
-  save(lease: Lease, record: RecordV1): Promise<void>;
+  read(): Promise<RecordV2 | null>;
+  save(lease: Lease, record: RecordV2): Promise<void>;
   release(lease: Lease): Promise<void>;
 };
 
@@ -40,14 +33,14 @@ async function load(file: string): Promise<string | null> {
   try { return await readFile(file, 'utf8'); }
   catch (e) { if (code(e) === 'ENOENT') return null; throw e; }
 }
-function decode(raw: string | null): RecordV1 | null {
+function decode(raw:string|null): RecordV2|null {
   if (!raw) return null;
-  try {
-    const { record, checksum } = JSON.parse(raw);
-    if (record.version !== 1 || !record.state?.plan || !record.ws?.path || !Array.isArray(record.reservations) ||
-        digest(JSON.stringify(record)) !== checksum) return null;
-    return record;
-  } catch { return null; }
+  let data;
+  try { data=JSON.parse(raw); } catch { return null; }
+  const record=data?.record;
+  if (!record || digest(JSON.stringify(record))!==data.checksum) return null;
+  if (record.version!==2) throw Error('Incompatible run. Use the prior extension version to finish it. No changes made.');
+  return record;
 }
 async function atomic(file: string, value: string, exclusive = false) {
   const temp = `${file}.${randomUUID()}.tmp`;
@@ -78,14 +71,6 @@ export async function ownerStatus(dir:string) {
   } catch(e) {
     return code(e)==='ESRCH'||code(e)==='ENOENT'?'clear':'unknown';
   }
-}
-
-export async function lastActivity(dir:string,record:RecordV1) {
-  try {
-    const marker=JSON.parse(await load(join(dir,'activity.json'))??'null');
-    if (marker?.run===record.state.plan.runId && marker.sequence===record.state.sequence &&
-        marker.started===record.child?.startedAt && Number.isSafeInteger(marker.at)) return new Date(marker.at).toISOString();
-  } catch { /* Optional telemetry never determines liveness or authorizes recovery. */ }
 }
 
 export async function openStore(userDir: string, root: string): Promise<Store> {
@@ -122,12 +107,6 @@ export async function openStore(userDir: string, root: string): Promise<Store> {
   }
   return {
     dir, claim,
-    async activity(lease,record) {
-      if (!record.child) return;
-      await assertOwner(lease);
-      await atomic(join(dir,'activity.json'),JSON.stringify({run:record.state.plan.runId,
-        sequence:record.state.sequence,started:record.child.startedAt,at:Date.now()}));
-    },
     async release(lease) { await assertOwner(lease); await unlink(ownerFile); },
     async read() {
       const raw = await load(current);

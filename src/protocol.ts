@@ -1,20 +1,15 @@
-import { testIdentifier } from './evidence.ts';
 import { safeDetail } from './diagnostics.ts';
 
-export const legacyReviewerBlocker='Reviewer reported a blocker.';
-export const legacyBlocker='Worker reported a blocker; inspect the task and workspace.';
 export type AssignmentKey = {
   runId: string;
   taskId: string;
   attemptId: string;
-  stage: 'implement' | 'review' | 'final' | 'architect';
+  stage: 'implement' | 'review';
   snapshot: string;
 };
 export type Result = { key: AssignmentKey } & (
   | { decision: 'done'; evidence: string[] }
   | { decision: 'approved' }
-  | { decision: 'consult' | 'guidance'; message:string }
-  | { decision:'evidence_requested'; testName:string }
   | { decision: 'changes_requested'; feedback: string[] }
   | { decision: 'blocked'; reason: string; workerStop?:true }
 );
@@ -44,12 +39,6 @@ export function providerFailure(detail = '') {
 function decision(name: string, args: unknown, key: AssignmentKey): Result | undefined {
   if (!object(args)) return;
   const count = Object.keys(args).length;
-  if (name==='ask_architect' || name==='guide_task') {
-    if ((name==='guide_task')!==(key.stage==='architect') || count!==1 || !text(args.message) || args.message.length>600) return;
-    const message=safeDetail(args.message);
-    if (message) return {key,decision:name==='guide_task'?'guidance':'consult',message};
-    return;
-  }
   if (key.stage==='implement') {
     if (name==='report_blocker' && (!count || (count===1 && text(args.reason) && args.reason.length<=300))) {
       const detail=text(args.reason)?safeDetail(args.reason):undefined;
@@ -57,17 +46,13 @@ function decision(name: string, args: unknown, key: AssignmentKey): Result | und
     }
     return;
   }
-  if (key.stage==='architect' && name!=='report_blocker') return;
   if (name === 'approve_task' && !count) return {key,decision:'approved'};
-  if (name==='request_evidence' && count===1 && testIdentifier(args.testName)) {
-    return {key,decision:'evidence_requested',testName:args.testName};
-  }
   if (name === 'request_changes' && count === 1 && text(args.feedback)) {
     return {key,decision:'changes_requested',feedback:[args.feedback]};
   }
   if (name==='report_blocker' && count===1 && text(args.reason) && args.reason.length<=300) {
     const detail=safeDetail(args.reason);
-    if (detail) return {key,decision:'blocked',reason:(key.stage==='architect'?'Architect':'Reviewer')+' reported a blocker: '+detail};
+    if (detail) return {key,decision:'blocked',reason:'Reviewer'+' reported a blocker: '+detail};
   }
 }
 
@@ -92,7 +77,7 @@ async function* events(stdout: AsyncIterable<Uint8Array>) {
 // Exactly one successful, terminal decision in this isolated session. A retry cannot
 // inherit an approval, and a failed or conflicting call cannot be repaired by prose.
 function decisions(key: AssignmentKey) {
-  const actions = new Set(['approve_task','request_changes','request_evidence','report_blocker','ask_architect','guide_task']);
+  const actions = new Set(['approve_task','request_changes','report_blocker']);
   let pending: { id:string; name:string; result:Result } | undefined;
   let verdict: Result | undefined;
   let invalid = false;
@@ -124,7 +109,7 @@ function decisions(key: AssignmentKey) {
         return verdict ?? {key,decision:'done',evidence:[]};
       }
       if (invalid || pending) throw new SessionError('Invalid, unfinished or conflicting review actions.');
-      if (!verdict) throw new MissingDecision((key.stage==='architect'?'Architect':'Reviewer')+' finished without a decision tool call.');
+      if (!verdict) throw new MissingDecision('Reviewer finished without a decision tool call.');
       return verdict;
     },
   };
@@ -167,5 +152,10 @@ export async function readResult(stdout: AsyncIterable<Uint8Array>, expected: As
   }
   if (!settled || !object(message) || message.role !== 'assistant' || message.stopReason !== 'stop' ||
       !Array.isArray(message.content)) throw new SessionError('No successful final assistant message');
-  return terminal.finish();
+  const result=terminal.finish();
+  if (result.decision==='done') {
+    result.evidence=message.content.filter(part=>object(part) && part.type==='text' && text(part.text))
+      .map(part=>part.text.slice(0,4000));
+  }
+  return result;
 }

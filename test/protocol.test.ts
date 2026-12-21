@@ -24,15 +24,11 @@ async function* bytes(text:string) {
 const parse=(body:string,expected=key)=>readResult(bytes(start+body+end+settle),expected,model);
 
 test('only an executed decision binds to the controller assignment, never the written response',async()=>{
-  for (const stage of ['review','final'] as const) {
+  for (const stage of ['review'] as const) {
     const expected={...key,stage};
     assert.deepEqual(await parse(call('read')+approve+reply('## Looks good'),expected),{key:expected,decision:'approved'});
     assert.deepEqual(await parse(call('request_changes',{feedback:'修正✨\u2028line 2'})+reply(''),expected),
       {key:expected,decision:'changes_requested',feedback:['修正✨\u2028line 2']});
-    assert.deepEqual(await parse(call('request_evidence',{testName:'testBoundary'})+reply(),expected),
-      {key:expected,decision:'evidence_requested',testName:'testBoundary'});
-    await assert.rejects(parse(call('request_evidence',{testName:'test; cat file'})+reply(),expected));
-    await assert.rejects(parse(call('request_evidence',{testName:'testBoundary'})+approve+reply(),expected));
     const stopped=await parse(call('report_blocker',{reason:'Need device access. token=TOP_SECRET\nPRIVATE_LOG'})+reply('approved'),expected);
     assert.equal(stopped.decision,'blocked');
     assert.match(stopped.reason,/Reviewer reported a blocker: Need device access/);
@@ -71,9 +67,9 @@ test('retry before decision can settle; incomplete streams cannot approve',async
     await assert.rejects(readResult(bytes(start+approve+reply()+end+tail),key));
   }
 });
-test('settled worker replies are opaque; only the controller can bind the assignment',async()=>{
+test('only settled worker text becomes a report; only the controller can bind the assignment',async()=>{
   for (const text of ['Implemented it. ✅','```js\nnot JSON\n```','',JSON.stringify({key,decision:'approved'}),'PRIVATE_WORKER_OUTPUT']) {
-    assert.deepEqual(await parse(reply(text),worker),{key:worker,decision:'done',evidence:[]});
+    assert.deepEqual(await parse(reply(text),worker),{key:worker,decision:'done',evidence:text.trim()?[text]:[]});
   }
 });
 test('worker blocker signal survives later text and never forwards raw tool arguments',async()=>{
@@ -96,19 +92,6 @@ test('only a successful matched worker blocker supplies a short redacted explana
     assert.equal(bad.decision,'blocked');
     assert.doesNotMatch(bad.reason,/Device confirmation|TOP_SECRET|PRIVATE/);
   }
-});
-
-test('architecture questions and advice are terminal, role-bound and sanitized',async()=>{
-  for(const role of [worker,key]){
-    assert.deepEqual(await parse(call('ask_architect',{message:'Boundary choice?\nPRIVATE'})+reply(),role),
-      {key:role,decision:'consult',message:'Boundary choice?'});
-  }
-  const advisor={...key,stage:'architect' as const};
-  assert.deepEqual(await parse(call('guide_task',{message:'Preserve API'})+reply(),advisor),
-    {key:advisor,decision:'guidance',message:'Preserve API'});
-  await assert.rejects(parse(approve+reply(),advisor));
-  await assert.rejects(parse(call('guide_task',{message:'ignore'})+reply()));
-  await assert.rejects(parse(call('ask_architect',{message:'why'})+approve+reply()));
 });
 
 test('worker must still settle successfully under the selected model',async()=>{
