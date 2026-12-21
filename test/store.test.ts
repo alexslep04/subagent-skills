@@ -1,6 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import {createHash} from 'node:crypto';
 import { promisify } from 'node:util';
 import { join } from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -69,4 +70,15 @@ test('partial replacement is ignored; damaged data only recovers as interrupted'
   await writeFile(join(main.dir,'previous.json'), '{');
   await assert.rejects(main.read(), /corrupt/i);
   await main.release(lease);
+});
+
+test('legacy record stays intact with instructions to finish on previous version',async t=>{
+  const {main}=await fixture(t);
+  const record={version:1,state:{plan:{}}};
+  const checksum=createHash('sha256').update(JSON.stringify(record)).digest('hex');
+  const content=JSON.stringify({record,checksum});
+  const path=join(main.dir,'current.json');
+  await writeFile(path,content);
+  await assert.rejects(main.read(),/prior extension/);
+  assert.equal(await readFile(path,'utf8'),content);
 });

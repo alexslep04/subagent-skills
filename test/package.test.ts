@@ -29,6 +29,6 @@ test('npm package exposes only the documented Pi extension, runtime and operatin
   assert.deepEqual(manifest.pi,{extensions:['./extensions/orchestrate.ts']});
   assert.ok(!manifest.private && manifest.keywords.includes('pi-package'));
   const readme = await readFile(join(cwd,'README.md'),'utf8');
-  for (const action of ['setup','validate','start','status','pause','resume','reset']) assert.ok(readme.includes(`/orchestrate ${action}`));
+  for (const action of ['setup','validate','start','status','pause','resume']) assert.ok(readme.includes(`/orchestrate ${action}`));
   assert.match(readme,/pi install git:github.com\/alexslep04\/subagent-skills@/);
 });

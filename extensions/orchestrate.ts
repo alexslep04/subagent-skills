@@ -10,7 +10,8 @@ import {ensureGit,requireReady} from '../src/readiness.ts';
 import {drive,type RunContext} from '../src/run.ts';
 import {label,setup} from '../src/setup.ts';
 import {openStore,type Store,type RecordV2} from '../src/store.ts';
-import {clean,status} from '../src/view.ts';
+import {reconcile} from '../src/recover.ts';
+import {clean,liveStatus,status} from '../src/view.ts';
 
 const actions=['setup','validate','start','status','pause','resume'];
 const widget='subagent-skills';
@@ -30,7 +31,21 @@ async function execution(ctx:Context,store:Store,action:string,arg:string,signal
   const prior=await store.read();
   if (action==='resume') {
     if (!prior || prior.phase==='complete') throw Error('No unfinished run.');
-    if (await ctx.ui.confirm('Resume saved run?',status(prior),{signal})) return prior;
+    await reconcile(prior);
+    const s=prior.state;
+    const needWorker=s.stage==='implement' && s.workers>=s.limits.worker;
+    const needReview=s.reviews>=s.limits.reviewer;
+    const needCap=s.spent>=s.cap;
+    const increases=[needWorker?'1 worker session per task':'',needReview?'1 reviewer session per task':'',
+      needCap?'1 reviewer session for the run':''].filter(Boolean);
+    const detail=status(prior)+'\n'+label(s.roles.worker)+' → '+label(s.roles.reviewer);
+    const warning=increases.length?'\nIncrease limits by '+increases.join(', ')+'?':'';
+    if (await ctx.ui.confirm('Resume saved run?',detail+warning,{signal})) {
+      if (needWorker) s.limits.worker++;
+      if (needReview) s.limits.reviewer++;
+      if (needCap) s.cap++;
+      return prior;
+    }
     return;
   }
   if (prior && prior.phase!=='complete') throw Error('Unfinished run. Use /orchestrate resume.');
@@ -95,7 +110,7 @@ export function register(pi: ExtensionAPI, options: Options) {
       }
       const controller = new AbortController();
       try {
-        if (action==='status') return ctx.ui.notify(status(await (await openStore(options.data,ctx.cwd)).read()));
+        if (action==='status') return ctx.ui.notify(await liveStatus(await openStore(options.data,ctx.cwd)));
         if (active || pending || !ctx.isIdle()) return ctx.ui.notify('Another operation is active.','warning');
         pending=controller;
         const {signal}=controller;
@@ -111,7 +126,7 @@ export function register(pi: ExtensionAPI, options: Options) {
           if (signal.aborted) return;
           const finished=drive({store,lease,record,agent:options.agent,
             entrypoint:join(getPackageDir(),'dist','cli.js'),
-            update:r=>ctx.ui.setWidget(widget,[status(r)])},signal)
+            update:r=>ctx.ui.setWidget(widget,[status(r,false)])},signal)
             .then(()=>ctx.ui.notify(status(record)))
             .finally(()=>store.release(lease))
             .catch(error=>ctx.ui.notify(clean(String(error)),'error'))

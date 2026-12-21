@@ -5,7 +5,9 @@ import { readFile, writeFile } from 'node:fs/promises';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { git, repo } from './fixtures/repo.ts';
 import { register } from '../extensions/orchestrate.ts';
-import { openStore } from '../src/store.ts';
+import { openStore, type RecordV2 } from '../src/store.ts';
+import {openWorkspace,startingPoint} from '../src/git.ts';
+import {initial} from '../src/loop.ts';
 import type { RunContext } from '../src/run.ts';
 
 const model = { provider: 'fixture', id: 'agent', name: 'Demo', reasoning: false };
@@ -82,4 +84,34 @@ test('validate and start explain missing baseline; setup can create it without i
   await p.command(`validate ${f.source}`);
   assert.match(p.notes.at(-1)!,/Validated/);
   assert.equal(f.calls(),0);
+});
+
+test('reopen preserves last reservation and feedback; unexpected edits stop resume',async t=>{
+  const f=await fixture(t);
+  const ws=await openWorkspace(f.root,'restart');
+  const state=initial([{id:'one',instructions:'work'}],{worker:model,reviewer:model},1);
+  Object.assign(state,{spent:1,reviews:1,stage:'review',feedback:['show tests']});
+  const tree=(await startingPoint(ws.path)).tree;
+  const record:RecordV2={version:2,ws,state,head:ws.baseline,tree,phase:'running',
+    intent:{runId:ws.branch,taskId:'one',snapshot:tree,stage:'review',attemptId:'last'}};
+  const lease=await f.store.claim();
+  await f.store.save(lease,record);
+  await f.store.release(lease);
+  let launches=0;
+  const p=f.session(async()=>{launches++;throw Error('unexpected launch');});
+  await p.event('session_start');
+  await p.command('status');
+  assert.match(p.notes.at(-1)!,/interrupted/);
+  assert.match(p.notes.at(-1)!,/show tests/);
+  assert.match(p.notes.at(-1)!,/review sessions left: 0/);
+  assert.equal(launches,0);
+  const extra=join(ws.path,'mine.txt');
+  await writeFile(extra,'mine');
+  await p.command('resume');
+  await p.event('session_shutdown');
+  assert.equal(await readFile(extra,'utf8'),'mine');
+  assert.equal(launches,0);
+  assert.match(p.notes.join(' '),/Workspace changed/);
+  const saved=(await f.store.read())!.state;
+  assert.equal(saved.cap-saved.spent,0);
 });
